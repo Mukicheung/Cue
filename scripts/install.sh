@@ -22,7 +22,7 @@ MIRROR_BASE="${MIRROR_BASE%/}"
 MIRROR_HOST="${MIRROR_BASE#https://}"
 MIRROR_HOST="${MIRROR_HOST#http://}"
 MIRROR_HOST="${MIRROR_HOST%/}"
-TARGET_VERSION="2.0.3"
+TARGET_VERSION="2.1.1"
 url="http://127.0.0.1:${PORT}"
 
 local_health_body() {
@@ -384,8 +384,8 @@ bootstrap_with_uv() {
   [[ -x "$uv_bin" ]] || return 1
   if [[ ! -x "$VENV_DIR/bin/python" ]]; then
     echo "[1/2] 正在通过高速镜像自动准备独立 Python 3.12 环境..."
-    if ! env UV_PYTHON_INSTALL_MIRROR="https://mirror.nju.edu.cn/github-release/indygreg/python-build-standalone" "$uv_bin" venv --python 3.12 "$VENV_DIR" 2>/dev/null; then
-      "$uv_bin" venv --python 3.12 "$VENV_DIR"
+    if ! env UV_PYTHON_INSTALL_MIRROR="https://mirror.nju.edu.cn/github-release/indygreg/python-build-standalone" "$uv_bin" venv --seed --python 3.12 "$VENV_DIR" 2>/dev/null; then
+      "$uv_bin" venv --seed --python 3.12 "$VENV_DIR"
     fi
   fi
   echo "[2/2] 正在通过高速镜像安装 Cue 组件..."
@@ -396,11 +396,22 @@ if [[ ! -x "$VENV_DIR/bin/cinebridge" || "$FORCE_UPDATE" == "1" ]]; then
   if PYTHON_BIN="$(find_python311)"; then
     if [[ ! -x "$VENV_DIR/bin/python" ]]; then
       echo "[1/3] 首次运行：正在创建本地独立运行环境..."
-      "$PYTHON_BIN" -m venv "$VENV_DIR"
+      "$PYTHON_BIN" -m venv "$VENV_DIR" || rm -rf "$VENV_DIR"
     fi
-    echo "[2/3] 正在通过高速镜像安装依赖组件（约 15~30 秒）..."
-    pip_fast_install "$VENV_DIR/bin/pip"
-    echo "[3/3] 依赖安装完成！"
+    if [[ -x "$VENV_DIR/bin/python" && ! -x "$VENV_DIR/bin/pip" ]]; then
+      "$VENV_DIR/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 || true
+    fi
+    if [[ -x "$VENV_DIR/bin/pip" ]]; then
+      echo "[2/3] 正在通过高速镜像安装依赖组件（约 15~30 秒）..."
+      pip_fast_install "$VENV_DIR/bin/pip"
+      echo "[3/3] 依赖安装完成！"
+    else
+      rm -rf "$VENV_DIR"
+      if ! bootstrap_with_uv; then
+        echo "自动准备 Python 3.12 失败，请先安装 Python 3.11+（https://www.python.org/downloads/）后重试。" >&2
+        exit 1
+      fi
+    fi
   else
     if ! bootstrap_with_uv; then
       echo "自动准备 Python 3.12 失败，请先安装 Python 3.11+（https://www.python.org/downloads/）后重试。" >&2

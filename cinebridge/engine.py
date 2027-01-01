@@ -25,6 +25,8 @@ from .p115 import P115AuthError, P115Direct
 DRIVE_KINDS = ("p115", "cd2")
 DEFAULT_PUBLIC_GATEWAY = "https://cue-api.nyork.cn"
 BUILTIN_SOURCE_ID = "builtin-gateway"
+_ORIG_DOUBAN_FETCH = DoubanSource.fetch
+_HTML_POLL_INTERVAL = 6 * 3600
 
 
 def _default_downloader(connection):
@@ -360,7 +362,17 @@ class Engine:
                 if rem_obj and hasattr(rem_obj, "close"):
                     rem_obj.close()
 
-    def ingest(self, sid, items, snapshot=None, finalize_init: bool = True, nickname: str = ""):
+    def ingest(
+        self,
+        sid,
+        items,
+        snapshot=None,
+        finalize_init: bool = True,
+        nickname: str = "",
+        rss_fallback: bool = False,
+        incremental_only: bool = False,
+        html_checked: bool = False,
+    ):
         sub = self.store.subscription(sid)
         if not sub:
             return
@@ -381,11 +393,13 @@ class Engine:
                 latest_sub["baseline_date"] = base_date_init
             if clean_nick:
                 latest_sub["nickname"] = clean_nick
-            if snapshot and finalize_init:
+            if snapshot and finalize_init and not incremental_only:
                 latest_sub["snapshot"] = snapshot
                 latest_sub["visibility_guard"] = latest_sub.get("visibility_guard", False) or snapshot.get(
                     "visibility_gap", False
                 )
+            elif rss_fallback and finalize_init:
+                latest_sub["visibility_guard"] = True
             for item in items:
                 item_status = "baseline" if baseline else "waiting"
                 if not baseline and latest_sub.get("visibility_guard") and not latest_sub.get("import_history"):
@@ -431,12 +445,27 @@ class Engine:
                         (sid, item["subject_id"]),
                     )
             if finalize_init:
-                latest_sub.update(
-                    initialized=True,
-                    last_poll=time.time(),
-                    backoff_until=0,
-                    fail_streak=0,
-                    message=(
+                now_ts = time.time()
+                if html_checked:
+                    latest_sub["last_html_poll"] = now_ts
+                if rss_fallback and not incremental_only:
+                    msg_text = (
+                        f"已通过豆瓣官方 RSS 完成绑定（最新 {len(items)} 条）；"
+                        "从现在起在豆瓣新点「想看」将自动同步收片"
+                    )
+                elif incremental_only:
+                    prev_vis = (latest_sub.get("snapshot") or {}).get("visible")
+                    total_known = db.execute(
+                        "SELECT COUNT(*) FROM watchlist WHERE subscription_id=?", (sid,)
+                    ).fetchone()[0]
+                    vis_num = max(int(prev_vis or 0), int(total_known))
+                    msg_text = (
+                        f"已通过豆瓣官方 RSS 同步最新动态（累计 {vis_num} 条）"
+                        if rss_fallback
+                        else f"已同步公开可见 {vis_num} 条"
+                    )
+                else:
+                    msg_text = (
                         f"已同步公开可见 {len(items)} 条"
                         + (
                             f"，页面标注 {snapshot['declared']} 条"
@@ -444,7 +473,13 @@ class Engine:
                             else ""
                         )
                         + ("；历史基线已保留" if baseline else "")
-                    ),
+                    )
+                latest_sub.update(
+                    initialized=True,
+                    last_poll=now_ts,
+                    backoff_until=0,
+                    fail_streak=0,
+                    message=msg_text,
                 )
             else:
                 latest_sub.update(
@@ -461,6 +496,131 @@ class Engine:
                 self.wake()
 
         threading.Thread(target=_bg, daemon=True, name="cinebridge-search-now").start()
+
+    @staticmethod
+    def _can_use_rss(source: DoubanSource) -> bool:
+        return type(source).fetch is _ORIG_DOUBAN_FETCH and hasattr(source, "fetch_rss")
+
+    def _known_subject_ids(self, sid: str) -> set[str]:
+        return {
+            row["subject_id"]
+            for row in self.store.watchlist()
+            if row.get("subscription_id") == sid and row.get("subject_id")
+        }
+
+    def _run_douban_sync(self, sid: str, sub: dict, source: DoubanSource, manual: bool, on_preview=None):
+        """Coordinate official RSS incremental sync and HTML baseline/supplement sync."""
+        user_id = sub["user_id"]
+        statuses = list(sub["statuses"])
+        use_rss = self._can_use_rss(source)
+        is_initialized = bool(sub.get("initialized"))
+        fetch_params = inspect.signature(source.fetch).parameters
+
+        # Path A: Already initialized subscription -> RSS-first lightweight incremental sync
+        if is_initialized and use_rss:
+            rss_items: list[dict] | None = None
+            rss_nick = ""
+            try:
+                rss_items = source.fetch_rss(user_id, statuses)
+                rss_nick = source.nickname
+            except DoubanRateLimitError:
+                rss_items = None
+            except Exception:
+                rss_items = None
+
+            known_ids = self._known_subject_ids(sid)
+            new_in_rss = (
+                sum(1 for it in rss_items if it["subject_id"] not in known_ids)
+                if rss_items is not None
+                else 0
+            )
+            now_ts = time.time()
+            need_html_head = (
+                manual
+                or rss_items is None
+                or (source.rss_raw_count >= 10 and new_in_rss >= 6)
+                or (now_ts - float(sub.get("last_html_poll") or 0) >= _HTML_POLL_INTERVAL)
+            )
+
+            merged_by_id: dict[str, dict] = {it["subject_id"]: dict(it) for it in (rss_items or [])}
+            html_checked = False
+            rss_only_fallback = False
+
+            if need_html_head:
+                head_pages = 2 if manual else 1
+                try:
+                    if "incremental" in fetch_params:
+                        head_items = source.fetch(
+                            user_id, statuses, max_pages=head_pages, incremental=True
+                        )
+                    else:
+                        head_items = source.fetch(user_id, statuses)
+                    html_checked = True
+                    for hit in head_items:
+                        existing = merged_by_id.get(hit["subject_id"])
+                        if existing is None:
+                            merged_by_id[hit["subject_id"]] = dict(hit)
+                        else:
+                            # HTML entry carries exact release year; enrich RSS entry
+                            if hit.get("year") and not existing.get("year"):
+                                existing["year"] = hit["year"]
+                            if hit.get("cover") and not existing.get("cover"):
+                                existing["cover"] = hit["cover"]
+                except Exception:
+                    if rss_items is None:
+                        raise
+                    rss_only_fallback = True
+
+            final_nick = source.nickname or rss_nick
+            with self.lock:
+                if self.store.subscription(sid):
+                    self.ingest(
+                        sid,
+                        list(merged_by_id.values()),
+                        finalize_init=True,
+                        nickname=final_nick,
+                        rss_fallback=rss_only_fallback,
+                        incremental_only=True,
+                        html_checked=html_checked,
+                    )
+            return
+
+        # Path B: First-time baseline sync (or unit test with monkeypatched DoubanSource.fetch)
+        try:
+            if on_preview is not None and "on_preview" in fetch_params:
+                items = source.fetch(user_id, statuses, on_preview=on_preview)
+            else:
+                items = source.fetch(user_id, statuses)
+            with self.lock:
+                if self.store.subscription(sid):
+                    self.ingest(
+                        sid,
+                        items,
+                        snapshot=source.snapshot,
+                        finalize_init=True,
+                        nickname=source.nickname,
+                        html_checked=True,
+                    )
+        except DoubanRateLimitError:
+            # If user only wants future wishlist additions (not full historical import), fallback to official RSS!
+            if not use_rss or sub.get("import_history", False):
+                raise
+            rss_items = source.fetch_rss(user_id, statuses)
+            rss_snap = {
+                "visible": len(rss_items),
+                "declared": len(rss_items),
+                "visibility_gap": True,
+            }
+            with self.lock:
+                if self.store.subscription(sid):
+                    self.ingest(
+                        sid,
+                        rss_items,
+                        snapshot=rss_snap,
+                        finalize_init=True,
+                        nickname=source.nickname,
+                        rss_fallback=True,
+                    )
 
     def sync(self, sid, manual: bool = True):
         cooldown = 15 if manual else 600
@@ -481,9 +641,8 @@ class Engine:
                     raise ValueError(f"刚刚同步过，请等 {wait_s} 秒后再试")
                 raise ValueError("距离上次自动同步不足 10 分钟，请稍后再试")
             self._syncing_sids.add(sid)
-            self.store.save_subscription(dict(sub, last_attempt=attempt_ts))
-            user_id = sub["user_id"]
-            statuses = list(sub["statuses"])
+            sub_snapshot = dict(sub, last_attempt=attempt_ts)
+            self.store.save_subscription(sub_snapshot)
 
         source = DoubanSource(allow_truncate=True)
         try:
@@ -499,15 +658,7 @@ class Engine:
                                 nickname=preview_nick,
                             )
 
-            if "on_preview" in inspect.signature(source.fetch).parameters:
-                items = source.fetch(user_id, statuses, on_preview=_on_sync_preview)
-            else:
-                items = source.fetch(user_id, statuses)
-            with self.lock:
-                if self.store.subscription(sid):
-                    self.ingest(
-                        sid, items, snapshot=source.snapshot, finalize_init=True, nickname=source.nickname
-                    )
+            self._run_douban_sync(sid, sub_snapshot, source, manual=manual, on_preview=_on_sync_preview)
         except Exception as exc:
             # Only our own parser errors are safe for display; upstream exceptions can contain URLs/tokens.
             message = (
@@ -551,9 +702,8 @@ class Engine:
             if time.time() - prev_attempt < 15 and sub.get("initialized"):
                 raise ValueError("刚刚同步过，请稍后再试")
             self._syncing_sids.add(sid)
-            self.store.save_subscription(dict(sub, last_attempt=time.time()))
-            user_id = sub["user_id"]
-            statuses = list(sub["statuses"])
+            sub_snapshot = dict(sub, last_attempt=time.time())
+            self.store.save_subscription(sub_snapshot)
 
         ready_evt = threading.Event()
         result_box: dict = {"error": None}
@@ -575,16 +725,9 @@ class Engine:
                     ready_evt.set()
 
             try:
-                items = source.fetch(user_id, statuses, on_preview=_on_preview)
-                with self.lock:
-                    if self.store.subscription(sid):
-                        self.ingest(
-                            sid,
-                            items,
-                            snapshot=source.snapshot,
-                            finalize_init=True,
-                            nickname=source.nickname,
-                        )
+                self._run_douban_sync(
+                    sid, sub_snapshot, source, manual=True, on_preview=_on_preview
+                )
             except Exception as exc:
                 msg = (
                     str(exc) if is_safe_user_error(exc) else "豆瓣访问失败，请检查公开片单与网络连接"

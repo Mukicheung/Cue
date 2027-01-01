@@ -2737,6 +2737,7 @@
             </div>
             <div class="row-actions">
               <button type="button" class="text-link muted" data-action="focus-on-stage" data-key="wl-${esc(w.id)}" data-wl-id="${esc(w.id)}" data-clean="${esc(clean.toLowerCase())}">舞台定位</button>
+              <button type="button" class="text-link muted" data-action="watchlist-dismiss" data-wid="${esc(w.id)}" data-title="${esc(w.title)}">移除</button>
               ${watchBtn}
               ${extraBtn}
             </div>
@@ -4136,6 +4137,16 @@ volumes:
           await loadState({ silent: true });
           refreshLiveSurfaces();
           showToast("已开启自动追更，正在后台检索高清片源");
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
+      } else if (action === "watchlist-dismiss") {
+        btn.disabled = true;
+        try {
+          await api(`/api/watchlist/${encodeURIComponent(btn.dataset.wid)}`, { method: "DELETE" });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          showToast("已从我的片单移除");
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }

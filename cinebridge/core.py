@@ -1064,7 +1064,29 @@ class Store:
 
     def watchlist(self):
         with self.db() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM watchlist ORDER BY rowid DESC")]
+            return [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM watchlist WHERE status != 'dismissed' ORDER BY rowid DESC"
+                )
+            ]
+
+    def dismiss_watchlist_item(self, wid: str):
+        with self.write_db() as db:
+            row = db.execute("SELECT id, task_id FROM watchlist WHERE id=?", (wid,)).fetchone()
+            if not row:
+                raise ValueError("想看条目不存在")
+            tid = row["task_id"]
+            if tid:
+                db.execute(
+                    "UPDATE tasks SET status='cancelled', message='已随片单条目移除而取消' "
+                    "WHERE id=? AND status='queued'",
+                    (tid,),
+                )
+            db.execute(
+                "UPDATE watchlist SET status='dismissed', task_id=NULL WHERE id=?",
+                (wid,),
+            )
 
     def watchlist_item(self, wid):
         with self.db() as db:

@@ -201,17 +201,13 @@ if swiftc -Osize -whole-module-optimization \
     "$SCRIPT_DIR/CueApp.swift" \
     -o "$X64_BIN" 2>/dev/null; then
     strip -x "$X64_BIN"
-    TOTAL_UNIVERSAL=$(( $(stat -f%z "$ARM_BIN") + $(stat -f%z "$X64_BIN") ))
-    if (( TOTAL_UNIVERSAL < 200000 )); then
-        lipo -create "$ARM_BIN" "$X64_BIN" -output "$APP_BUNDLE/Contents/MacOS/Cue"
-    else
-        cp -f "$ARM_BIN" "$APP_BUNDLE/Contents/MacOS/Cue"
-    fi
+    lipo -create "$ARM_BIN" "$X64_BIN" -output "$APP_BUNDLE/Contents/MacOS/Cue"
 else
     cp -f "$ARM_BIN" "$APP_BUNDLE/Contents/MacOS/Cue"
 fi
 rm -f "$ARM_BIN" "$X64_BIN"
 chmod 0755 "$APP_BUNDLE/Contents/MacOS/Cue"
+cp -f "$REPO_ROOT/requirements.lock" "$APP_BUNDLE/Contents/Resources/requirements.lock"
 echo "    Cue binary size: $(stat -f%z "$APP_BUNDLE/Contents/MacOS/Cue") bytes"
 
 cp -f "$ASSETS_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"

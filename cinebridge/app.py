@@ -1,5 +1,6 @@
 import base64
 import hmac
+import mimetypes
 import os
 import posixpath
 import re
@@ -58,6 +59,18 @@ class DemoModeBlocked(Exception):
 
 
 REMOTE_COOKIE_NAME = "cue_remote_session"
+
+# Windows registry often maps .js to text/plain, breaking scripts under X-Content-Type-Options: nosniff
+mimetypes.init()
+for _ext, _mime in (
+    (".js", "application/javascript"),
+    (".mjs", "application/javascript"),
+    (".css", "text/css"),
+    (".svg", "image/svg+xml"),
+    (".webp", "image/webp"),
+    (".ico", "image/x-icon"),
+):
+    mimetypes.add_type(_mime, _ext, strict=True)
 AUTH_MAX_ATTEMPTS = 8
 AUTH_COOLDOWN_SECONDS = 60.0
 AUTH_WINDOW_SECONDS = 300.0
@@ -650,7 +663,7 @@ def create_app(
 
     def _is_same_origin(request: Request, origin: str) -> bool:
         sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        if sfs and sfs not in ("same-origin", "none"):
+        if sfs == "cross-site":
             return False
         parsed = urlsplit(origin)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -664,8 +677,9 @@ def create_app(
             p = u.port or (443 if default_scheme == "https" else 80)
             return h, p
 
+        strict_sfs_ok = not sfs or sfs in ("same-origin", "none")
         req_host = (request.headers.get("host") or "").strip()
-        if req_host:
+        if req_host and strict_sfs_ok:
             rh, rp = _norm_netloc(req_host, parsed.scheme)
             if (o_host, o_port) == (rh, rp):
                 return True
@@ -674,10 +688,20 @@ def create_app(
         if is_trusted_proxy_ip(client_ip):
             xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
             xfp = (request.headers.get("x-forwarded-proto") or parsed.scheme).split(",")[0].strip().lower()
-            if xfh:
+            if xfh and strict_sfs_ok:
                 fh, fp = _norm_netloc(xfh, xfp if xfp in ("http", "https") else parsed.scheme)
                 if o_host == fh and (o_port == fp or ":" not in xfh):
                     return True
+
+        # fnOS iOS App / local NAS reverse-proxy gateway: local nginx rewrites Host to 127.0.0.1:8766
+        # without X-Forwarded-Host while WebView sends LAN IP Origin + custom header X-Cue-Request: 1
+        # (custom header cannot be sent cross-origin without CORS preflight approval, blocking CSRF).
+        has_cue_hdr = (request.headers.get("x-cue-request") or "").strip() == "1"
+        if has_cue_hdr and sfs in ("", "same-origin", "same-site", "none"):
+            if not is_external_request(request) and not is_external_host(o_host):
+                return True
+            if _has_valid_remote_cookie(request) or _has_valid_admin_token(request):
+                return True
         return False
 
     class _CollapseSlashesMiddleware:
@@ -807,6 +831,10 @@ def create_app(
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         )
         req_p = request.url.path
+        if req_p.startswith("/static/") and req_p.endswith((".js", ".mjs")) and response.status_code == 200:
+            response.headers["Content-Type"] = "application/javascript; charset=utf-8"
+        elif req_p.startswith("/static/") and req_p.endswith(".css") and response.status_code == 200:
+            response.headers["Content-Type"] = "text/css; charset=utf-8"
         if (req_p.startswith("/api/posters/") or req_p.startswith("/static/posters/")) and response.status_code == 200:
             response.headers["Cache-Control"] = "public, max-age=604800"
         elif req_p.startswith("/static/") and req_p.endswith((".js", ".css", ".svg")) and response.status_code == 200:
@@ -1110,6 +1138,13 @@ def create_app(
         row["poster"] = f"/api/posters/{row['subject_id']}" if cover else None
         engine.trigger_search_async()
         return row
+
+    @app.delete("/api/watchlist/{wid}")
+    def watchlist_dismiss_one(wid: str):
+        _guard_demo()
+        with engine.lock:
+            store.dismiss_watchlist_item(wid)
+        return {"ok": True, "id": wid}
 
     poster_dir = store.directory / "posters"
     poster_guard = threading.Lock()
