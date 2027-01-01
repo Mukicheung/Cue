@@ -1,30 +1,49 @@
 import contextlib
+import hashlib
+import hmac
 import inspect
+import ipaddress
 import json
 import os
+import posixpath
 import re
+import socket
 import threading
 import time
 import uuid
 from datetime import datetime
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
+
+import httpx
 
 from .cd2 import CD2
 from .connectors import (
+    _TLS_CTX,
     AlistSource,
     DoubanRateLimitError,
     DoubanSource,
     GatewaySource,
     JsonSource,
     choose_candidate,
+    parse_release,
     safe_poster_url,
 )
-from .core import is_safe_user_error, normalize_magnet
+from .core import (
+    clean_folder_title,
+    is_blocked_webhook_ip,
+    is_safe_user_error,
+    normalize_magnet,
+    validate_webhook_url,
+)
 from .p115 import P115AuthError, P115Direct
 
 DRIVE_KINDS = ("p115", "cd2")
 DEFAULT_PUBLIC_GATEWAY = "https://cue-api.nyork.cn"
 BUILTIN_SOURCE_ID = "builtin-gateway"
+WEBHOOK_USER_AGENT = "Cue-Webhook/2.1.2"
+WEBHOOK_TIMEOUT = 5.0
+WEBHOOK_RETRY_DELAY = 1.5
 _ORIG_DOUBAN_FETCH = DoubanSource.fetch
 _HTML_POLL_INTERVAL = 6 * 3600
 
@@ -38,10 +57,21 @@ def _default_downloader(connection):
 class Engine:
     SEARCH_CACHE_TTL = 120.0
 
-    def __init__(self, store, downloader_factory=None, default_gateway: str = ""):
+    def __init__(
+        self,
+        store,
+        downloader_factory=None,
+        default_gateway: str = "",
+        webhook_http_factory=None,
+    ):
         self.store = store
         self.downloader_factory = downloader_factory or _default_downloader
         self.default_gateway = (default_gateway or "").strip()
+        self.webhook_http_factory = webhook_http_factory
+        self._webhook_sem = threading.BoundedSemaphore(4)
+        self._webhook_threads_lock = threading.Lock()
+        self._webhook_threads: set[threading.Thread] = set()
+        self._webhook_retry_delay = WEBHOOK_RETRY_DELAY
         self.lock = threading.RLock()
         self._tick_lock = threading.Lock()
         self._search_waiting_lock = threading.Lock()
@@ -61,6 +91,18 @@ class Engine:
     def stop(self):
         self.stop_event.set()
         self.wake_event.set()
+
+    def wait_webhooks(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            with self._webhook_threads_lock:
+                pending = [th for th in self._webhook_threads if th.is_alive()]
+            if not pending:
+                return
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            pending[0].join(timeout=min(0.25, rem))
 
     def _builtin_source_conn(self) -> dict:
         tok = (
@@ -215,8 +257,274 @@ class Engine:
             cur = self.store.task(tid)
             if not cur or cur["status"] in ("queued", "cancelled"):
                 return False
+            was_completed = cur["status"] == "completed"
             self.store.update_task(tid, **fields)
-            return True
+        if fields.get("status") == "completed" and not was_completed:
+            self._notify_task_completed(tid)
+        return True
+
+    @staticmethod
+    def _build_webhook_request(
+        event_name: str, payload: dict, secret: str = ""
+    ) -> tuple[bytes, dict[str, str]]:
+        raw_body_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        raw_body_bytes = raw_body_str.encode("utf-8")
+        event_id = str(payload["event_id"])
+        ts_str = str(payload["timestamp"])
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": WEBHOOK_USER_AGENT,
+            "X-Cue-Event": event_name,
+            "X-Cue-Event-Id": event_id,
+            "X-Cue-Timestamp": ts_str,
+        }
+        sec = (secret or "").strip()
+        if sec:
+            sig_input = f"{ts_str}.{event_id}.{raw_body_str}".encode("utf-8")
+            sig_hex = hmac.new(sec.encode("utf-8"), sig_input, hashlib.sha256).hexdigest()
+            headers["X-Cue-Signature"] = f"sha256={sig_hex}"
+        return raw_body_bytes, headers
+
+    def _verify_webhook_target_dns(self, url: str) -> str:
+        clean_url = validate_webhook_url(url)
+        if not clean_url:
+            raise ValueError("请先填写有效的 Webhook 接收地址")
+        if self.webhook_http_factory is not None:
+            return clean_url
+        u = urlsplit(clean_url)
+        host = (u.hostname or "").strip().lower().rstrip(".")
+        try:
+            ipaddress.ip_address(host)
+            return clean_url
+        except ValueError:
+            pass
+        port = u.port or (443 if u.scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return clean_url
+        for info in infos:
+            addr_str = info[4][0]
+            if is_blocked_webhook_ip(addr_str):
+                raise ValueError("Webhook 域名解析命中受保护的云元数据或保留地址，已拦截")
+        return clean_url
+
+    def _post_webhook_once(self, url: str, body_bytes: bytes, headers: dict[str, str]) -> int:
+        clean_url = self._verify_webhook_target_dns(url)
+        http_client = (
+            self.webhook_http_factory()
+            if self.webhook_http_factory is not None
+            else httpx.Client(
+                verify=_TLS_CTX,
+                timeout=httpx.Timeout(WEBHOOK_TIMEOUT, connect=WEBHOOK_TIMEOUT),
+                follow_redirects=False,
+                trust_env=False,
+            )
+        )
+        try:
+            resp = http_client.post(clean_url, content=body_bytes, headers=headers)
+            return int(resp.status_code)
+        finally:
+            if hasattr(http_client, "close"):
+                http_client.close()
+
+    def send_test_webhook(self, url: str, secret: str = "") -> dict:
+        clean_url = validate_webhook_url(url)
+        if not clean_url:
+            raise ValueError("请先填写有效的 Webhook 接收地址")
+        event_id = uuid.uuid4().hex
+        ts = int(time.time())
+        payload = {
+            "event": "webhook.test",
+            "event_id": event_id,
+            "timestamp": ts,
+            "status": "ok",
+        }
+        body_bytes, headers = self._build_webhook_request("webhook.test", payload, secret)
+        try:
+            code = self._post_webhook_once(clean_url, body_bytes, headers)
+        except ValueError:
+            raise
+        except (httpx.TimeoutException, TimeoutError):
+            return {
+                "ok": False,
+                "status_code": None,
+                "message": "测试连接超时（5 秒未响应），请检查接收端地址与端口",
+            }
+        except Exception:
+            return {
+                "ok": False,
+                "status_code": None,
+                "message": "测试连接失败，请确认接收端服务已启动且网络可达",
+            }
+        if 200 <= code < 300:
+            return {
+                "ok": True,
+                "status_code": code,
+                "message": f"测试通知已送达（HTTP {code}）",
+            }
+        if 300 <= code < 400:
+            return {
+                "ok": False,
+                "status_code": code,
+                "message": f"接收端返回了重定向（HTTP {code}），请直接填写最终接收地址",
+            }
+        return {
+            "ok": False,
+            "status_code": code,
+            "message": f"接收端返回 HTTP {code}，请检查接收端接口或签名密钥",
+        }
+
+    @staticmethod
+    def _sanitize_meta_title(raw_title: str) -> str:
+        s = str(raw_title or "").strip()
+        low = s.lower()
+        mag_pos = low.find("magnet:?")
+        if mag_pos >= 0:
+            s = s[:mag_pos].strip()
+        s = posixpath.basename(s.replace("\\", "/"))
+        cleaned = clean_folder_title(s)
+        cleaned = re.sub(r"[/\\]", " ", cleaned).strip()
+        if not cleaned or "magnet:?" in cleaned.lower():
+            return "Untitled"
+        return cleaned[:160]
+
+    def _extract_task_media_meta(self, task: dict) -> dict:
+        raw_title = str(task.get("title") or "")
+        parsed_task = parse_release(raw_title)
+        title_cand = parsed_task.get("title") or raw_title
+        year: int | None = parsed_task.get("year")
+        res_num = int(parsed_task.get("resolution") or 0)
+
+        wl = self.store.watchlist_by_task_id(task.get("id", ""))
+        if wl:
+            if wl.get("title"):
+                title_cand = str(wl["title"])
+            if wl.get("year") and not year:
+                with contextlib.suppress(ValueError, TypeError):
+                    year = int(wl["year"])
+            if wl.get("best_resolution") and not res_num:
+                with contextlib.suppress(ValueError, TypeError):
+                    res_num = int(wl["best_resolution"])
+            if wl.get("best_name") and (not year or not res_num):
+                parsed_best = parse_release(str(wl["best_name"]))
+                if not year and parsed_best.get("year"):
+                    year = int(parsed_best["year"])
+                if not res_num and parsed_best.get("resolution"):
+                    res_num = int(parsed_best["resolution"])
+
+        res_obj = self.store.resource_by_info_hash(task.get("info_hash", ""))
+        if res_obj:
+            if not year and res_obj.get("year"):
+                with contextlib.suppress(ValueError, TypeError):
+                    year = int(res_obj["year"])
+            if not res_num and res_obj.get("resolution"):
+                with contextlib.suppress(ValueError, TypeError):
+                    res_num = int(res_obj["resolution"])
+            extra_name = str(res_obj.get("name") or res_obj.get("raw_title") or "")
+            if extra_name and (not year or not res_num):
+                parsed_res = parse_release(extra_name)
+                if not year and parsed_res.get("year"):
+                    year = int(parsed_res["year"])
+                if not res_num and parsed_res.get("resolution"):
+                    res_num = int(parsed_res["resolution"])
+
+        if not year or not res_num:
+            for f_entry in task.get("files") or []:
+                f_raw = f_entry.get("name") or f_entry.get("path") if isinstance(f_entry, dict) else str(f_entry or "")
+                bname = posixpath.basename(str(f_raw or "").replace("\\", "/"))
+                if not bname:
+                    continue
+                parsed_f = parse_release(bname)
+                if not year and parsed_f.get("year"):
+                    year = int(parsed_f["year"])
+                if not res_num and parsed_f.get("resolution"):
+                    res_num = int(parsed_f["resolution"])
+                if year and res_num:
+                    break
+
+        return {
+            "title": self._sanitize_meta_title(title_cand),
+            "year": int(year) if year else None,
+            "resolution": f"{res_num}p" if res_num > 0 else "",
+        }
+
+    def _notify_task_completed(self, tid: str) -> None:
+        try:
+            task = self.store.task(tid)
+            if not task or task.get("status") != "completed":
+                return
+            if not self.store.claim_task_webhook_notify(tid):
+                return
+            cfg = self.store.webhook_settings(private=True)
+            raw_url = (cfg.get("webhook_url") or "").strip()
+            if not raw_url:
+                return
+            clean_url = validate_webhook_url(raw_url)
+            if not clean_url:
+                return
+            event_id = uuid.uuid4().hex
+            ts = int(time.time())
+            payload: dict[str, object] = {
+                "event": "task.completed",
+                "event_id": event_id,
+                "timestamp": ts,
+                "status": "completed",
+                "task_id": tid,
+            }
+            if cfg.get("webhook_include_meta"):
+                payload.update(self._extract_task_media_meta(task))
+            body_bytes, headers = self._build_webhook_request(
+                "task.completed", payload, cfg.get("webhook_secret", "")
+            )
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.store.event("Webhook 通知配置无效，入库任务不受影响")
+            return
+
+        def _deliver():
+            try:
+                with self._webhook_sem:
+                    for attempt in range(2):
+                        if self.stop_event.is_set():
+                            return
+                        try:
+                            code = self._post_webhook_once(clean_url, body_bytes, headers)
+                            if 200 <= code < 300:
+                                return
+                            if 500 <= code < 600 and attempt == 0 and not self.stop_event.is_set():
+                                if self._webhook_retry_delay > 0:
+                                    self.stop_event.wait(self._webhook_retry_delay)
+                                continue
+                            self.store.event(f"Webhook 通知未成功（HTTP {code}），入库任务不受影响")
+                            return
+                        except (httpx.TimeoutException, TimeoutError):
+                            if attempt == 0 and not self.stop_event.is_set():
+                                if self._webhook_retry_delay > 0:
+                                    self.stop_event.wait(self._webhook_retry_delay)
+                                continue
+                            self.store.event("Webhook 通知发送超时，入库任务不受影响")
+                            return
+                        except httpx.TransportError:
+                            if attempt == 0 and not self.stop_event.is_set():
+                                if self._webhook_retry_delay > 0:
+                                    self.stop_event.wait(self._webhook_retry_delay)
+                                continue
+                            self.store.event("Webhook 通知连接失败，请检查接收地址，入库任务不受影响")
+                            return
+                        except Exception:
+                            self.store.event("Webhook 通知发送失败，请检查接收地址，入库任务不受影响")
+                            return
+            except BaseException:
+                pass
+            finally:
+                with self._webhook_threads_lock:
+                    self._webhook_threads.discard(threading.current_thread())
+
+        th = threading.Thread(target=_deliver, daemon=True, name="cue-webhook")
+        with self._webhook_threads_lock:
+            self._webhook_threads.add(th)
+        th.start()
 
     def _report_auth_expired(self, msg: str):
         now = time.time()

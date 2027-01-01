@@ -48,7 +48,9 @@ from .core import (
     normalize_cloud_path,
     normalize_magnet,
     parse_host_header,
+    redact_webhook_url,
     torrent_magnet,
+    validate_webhook_url,
 )
 from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, Engine
 from .p115 import P115Direct, qr_image, qr_poll, qr_start
@@ -462,6 +464,19 @@ class AuthLoginBody(Model):
 class RemoteAccessBody(Model):
     enabled: bool
     password: str = Field(default="", max_length=256)
+
+
+class WebhookSettingsBody(Model):
+    webhook_url: str = Field(default="", max_length=2048)
+    webhook_secret: str = Field(default="", max_length=512)
+    webhook_include_meta: bool = False
+    clear_secret: bool = False
+
+
+class WebhookTestBody(Model):
+    webhook_url: str | None = Field(default=None, max_length=2048)
+    webhook_secret: str | None = Field(default=None, max_length=512)
+    use_saved_secret: bool = True
 
 
 class Subscription(Model):
@@ -1325,6 +1340,11 @@ def create_app(
                 "lan_url": "",
                 "remote_password_enabled": False,
                 "is_external_request": False,
+                "webhook": {
+                    "webhook_url": "",
+                    "has_webhook_secret": False,
+                    "webhook_include_meta": False,
+                },
                 "mode": "magnet",
                 "setup_done": True,
                 "has_115": False,
@@ -1358,6 +1378,7 @@ def create_app(
             "lan_url": _compute_lan_url(request),
             "remote_password_enabled": store.has_remote_password(),
             "is_external_request": _is_external,
+            "webhook": store.webhook_settings(private=False),
             "mode": mode or ("115" if drive else "magnet"),
             "setup_done": setup_done,
             "has_115": bool(drive),
@@ -1413,6 +1434,48 @@ def create_app(
             )
             resp.delete_cookie(key=REMOTE_COOKIE_NAME, path="/")
             return resp
+
+    @app.post("/api/cue/webhook")
+    def cue_save_webhook(body: WebhookSettingsBody):
+        _guard_demo()
+        with engine.lock:
+            saved = store.save_webhook_settings(
+                webhook_url=body.webhook_url,
+                webhook_secret=body.webhook_secret,
+                webhook_include_meta=body.webhook_include_meta,
+                clear_secret=body.clear_secret,
+            )
+        return {"ok": True, "webhook": saved}
+
+    @app.post("/api/webhook/test")
+    def webhook_test(body: WebhookTestBody | None = None):
+        _guard_demo()
+        saved = store.webhook_settings(private=True)
+        raw_url = (
+            body.webhook_url
+            if (body is not None and body.webhook_url is not None)
+            else saved["webhook_url"]
+        )
+        clean_url = validate_webhook_url(raw_url)
+        if not clean_url:
+            raise ValueError("请先填写有效的 Webhook 接收地址")
+        if body is not None and (body.webhook_secret or "").strip():
+            secret = body.webhook_secret.strip()
+        elif (body is None or body.use_saved_secret) and saved["webhook_secret"]:
+            secret = saved["webhook_secret"]
+        else:
+            secret = ""
+        res = engine.send_test_webhook(clean_url, secret)
+        if res.get("ok"):
+            return res
+        return JSONResponse(
+            {
+                "ok": False,
+                "status_code": res.get("status_code"),
+                "detail": res.get("message") or "Webhook 测试失败",
+            },
+            status_code=502,
+        )
 
     @app.post("/api/cue/mode")
     def cue_set_mode(body: CueModeBody, request: Request):
@@ -1751,6 +1814,12 @@ def create_app(
                 "version": __version__,
                 "demo_mode": True,
                 "mode": "magnet",
+                "webhook": {
+                    "enabled": False,
+                    "url": "",
+                    "has_secret": False,
+                    "include_meta": False,
+                },
                 "connections": [],
                 "subscriptions": 0,
                 "tasks_summary": {},
@@ -1758,10 +1827,17 @@ def create_app(
                 "recent_events": [],
             }
         conns = store.connections()
+        wh = store.webhook_settings(private=False)
         return {
             "app": "Cue",
             "version": __version__,
             "mode": store.get_setting("mode", ""),
+            "webhook": {
+                "enabled": bool(wh["webhook_url"]),
+                "url": redact_webhook_url(wh["webhook_url"]),
+                "has_secret": bool(wh["has_webhook_secret"]),
+                "include_meta": bool(wh["webhook_include_meta"]),
+            },
             "connections": [
                 {
                     "kind": c["kind"],

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -385,12 +386,21 @@ final class CueAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let cueShare = (home as NSString).appendingPathComponent(".local/share/cue")
         let intelVenv = (cueShare as NSString).appendingPathComponent("intel-runtime")
         let intelPy = (intelVenv as NSString).appendingPathComponent("bin/python3")
-        let readyFlag = (intelVenv as NSString).appendingPathComponent(".deps-v211-ok")
-        if FileManager.default.isExecutableFile(atPath: intelPy) && FileManager.default.fileExists(atPath: readyFlag) {
+        let legacyFlag = (intelVenv as NSString).appendingPathComponent(".deps-v211-ok")
+        let readyFlag = (intelVenv as NSString).appendingPathComponent(".deps-v212-ok")
+        let reqLock = resURL.appendingPathComponent("requirements.lock").path
+        guard let lockData = FileManager.default.contents(atPath: reqLock) else { return nil }
+        let lockHash = SHA256.hash(data: lockData).map { String(format: "%02x", $0) }.joined()
+
+        if !FileManager.default.fileExists(atPath: legacyFlag),
+           FileManager.default.isExecutableFile(atPath: intelPy),
+           FileManager.default.fileExists(atPath: (intelVenv as NSString).appendingPathComponent("pyvenv.cfg")),
+           let savedHash = try? String(contentsOfFile: readyFlag, encoding: .utf8)
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           savedHash == lockHash {
             return intelPy
         }
         updateStatusTitle("Cue · 首次初始化 Intel 运行环境（约 20 秒）…")
-        let reqLock = resURL.appendingPathComponent("requirements.lock").path
         let script = """
         set -euo pipefail
         export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin:$HOME/.local/share/cue/bin"
@@ -403,13 +413,22 @@ final class CueAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           curl -LsSf --connect-timeout 10 --max-time 60 https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="$UV_DIR" sh
           UV_BIN="$UV_DIR/uv"
         fi
+        rm -f "\(legacyFlag)" "\(readyFlag)"
+        if [ -e "\(intelVenv)" ]; then
+          if [ ! -x "\(intelPy)" ] || [ ! -f "\(intelVenv)/pyvenv.cfg" ] || ! "\(intelPy)" -c "import sys" >/dev/null 2>&1; then
+            rm -rf "\(intelVenv)"
+          fi
+        fi
         if [ ! -x "\(intelPy)" ]; then
-          env UV_PYTHON_INSTALL_MIRROR="https://mirror.nju.edu.cn/github-release/indygreg/python-build-standalone" "$UV_BIN" venv --python 3.12 "\(intelVenv)" || \
-          "$UV_BIN" venv --python 3.12 "\(intelVenv)"
+          rm -rf "\(intelVenv)"
+          if ! env UV_PYTHON_INSTALL_MIRROR="https://mirror.nju.edu.cn/github-release/indygreg/python-build-standalone" "$UV_BIN" venv --clear --python 3.12 "\(intelVenv)"; then
+            rm -rf "\(intelVenv)"
+            "$UV_BIN" venv --clear --python 3.12 "\(intelVenv)"
+          fi
         fi
         for M in "https://pypi.tuna.tsinghua.edu.cn/simple" "https://mirrors.aliyun.com/pypi/simple/" "https://pypi.org/simple"; do
           if "$UV_BIN" pip install --python "\(intelPy)" --only-binary=:all: --index-url "$M" -r "\(reqLock)"; then
-            touch "\(readyFlag)"
+            printf '%s\n' "\(lockHash)" > "\(readyFlag)"
             exit 0
           fi
         done
@@ -438,10 +457,16 @@ final class CueAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let bootstrap = resURL.appendingPathComponent("bootstrap_serve.py").path
         guard FileManager.default.fileExists(atPath: bootstrap) else { return nil }
 
+        let bundledAppDir = resURL.appendingPathComponent("app").path
+        var isAppDir: ObjCBool = false
+        let resolvedAppDir: String? = (FileManager.default.fileExists(atPath: bundledAppDir, isDirectory: &isAppDir) && isAppDir.boolValue)
+            ? bundledAppDir
+            : nil
+
         #if arch(x86_64)
-        let bundledSite = resURL.appendingPathComponent("runtime/lib/python3.12/site-packages").path
+        guard let appDir = resolvedAppDir else { return nil }
         if let intelPy = ensureIntelPythonRuntime(resURL: resURL, logPath: logPath) {
-            return (intelPy, bootstrap, bundledSite)
+            return (intelPy, bootstrap, appDir)
         }
         return nil
         #else
@@ -451,7 +476,7 @@ final class CueAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             resURL.appendingPathComponent("runtime/bin/python3.11").path,
         ]
         for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
-            return (c, bootstrap, nil)
+            return (c, bootstrap, resolvedAppDir)
         }
         return nil
         #endif
