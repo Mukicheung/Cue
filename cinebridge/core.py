@@ -465,6 +465,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,
                   created REAL NOT NULL, message TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY, data TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS idx_resources_source_created ON resources(source_id, created DESC);
                 CREATE INDEX IF NOT EXISTS idx_resources_created ON resources(created);
                 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created DESC);
@@ -622,7 +623,7 @@ class Store:
 
         cid = obj.get("id") or uuid.uuid4().hex
         kind = obj["kind"]
-        if kind not in ("alist", "json", "cd2", "gateway", "p115"):
+        if kind not in ("alist", "json", "cd2", "gateway", "p115", "webhook", "qbittorrent", "aria2"):
             raise ValueError("未知连接类型")
         with self.write_db() as db:
             config = dict(obj.get("config", {}))
@@ -654,7 +655,7 @@ class Store:
                     raise ValueError("连接地址须为 HTTP(S)，凭据请填写在令牌字段")
                 if kind == "gateway" and (url.scheme != "https" or url.query or set(config) - {"url", "token"}):
                     raise ValueError("云端网关须使用 HTTPS，仅填写网关地址和访问令牌")
-                if kind in ("alist", "cd2") and url.query:
+                if kind in ("alist", "cd2", "qbittorrent", "aria2") and url.query:
                     raise ValueError("服务地址不能包含查询参数")
                 if kind == "cd2" and "root" in config:
                     config["root"] = normalize_cloud_path(config.get("root"), default="/")
@@ -1065,6 +1066,48 @@ class Store:
     def watchlist(self):
         with self.db() as db:
             return [dict(r) for r in db.execute("SELECT * FROM watchlist ORDER BY rowid DESC")]
+
+    def save_person(self, obj):
+        pid = obj.get("id") or uuid.uuid4().hex
+        with self.write_db() as db:
+            old_row = db.execute("SELECT data FROM people WHERE id=?", (pid,)).fetchone()
+            old = {}
+            if old_row:
+                with contextlib.suppress(ValueError, TypeError):
+                    parsed = json.loads(old_row[0])
+                    if isinstance(parsed, dict):
+                        old = parsed
+            merged = {**old, **obj, "id": pid}
+            merged.setdefault("initialized", False)
+            merged.setdefault("enabled", True)
+            merged.setdefault("last_poll", 0)
+            merged.setdefault("message", "")
+            db.execute("INSERT OR REPLACE INTO people VALUES (?,?)", (pid, json.dumps(merged)))
+        return merged
+
+    def person(self, pid):
+        with self.db() as db:
+            row = db.execute("SELECT data FROM people WHERE id=?", (pid,)).fetchone()
+        if not row:
+            return None
+        with contextlib.suppress(ValueError):
+            return json.loads(row[0])
+        return None
+
+    def people(self):
+        with self.db() as db:
+            rows = db.execute("SELECT data FROM people ORDER BY rowid").fetchall()
+        out = []
+        for r in rows:
+            with contextlib.suppress(ValueError, TypeError):
+                obj = json.loads(r[0])
+                if isinstance(obj, dict):
+                    out.append(obj)
+        return out
+
+    def delete_person(self, pid):
+        with self.write_db() as db:
+            db.execute("DELETE FROM people WHERE id=?", (pid,))
 
     def watchlist_item(self, wid):
         with self.db() as db:

@@ -3448,8 +3448,62 @@ volumes:
     const drive = d.drive;
     const is115 = state.settingsMode === "115";
     const rootVal = drive?.config?.root || "/Cue影音";
-    const sources = (d.connections || []).filter((c) => c.kind !== "p115" && c.kind !== "cd2");
+    const sources = (d.connections || []).filter(
+      (c) => !["p115", "cd2", "qbittorrent", "aria2", "webhook"].includes(c.kind)
+    );
     const cd2s = (d.connections || []).filter((c) => c.kind === "cd2");
+    const downloads = (d.connections || []).filter((c) => c.kind === "qbittorrent" || c.kind === "aria2");
+    const notifies = (d.connections || []).filter((c) => c.kind === "webhook");
+    const dlListHtml = downloads
+      .map(
+        (c) => `
+        <li class="row-item">
+          <div class="row-main">
+            <div class="row-title">${esc(c.name)}</div>
+            <div class="row-sub"><span>${esc(c.kind === "qbittorrent" ? "qBittorrent" : "Aria2")}</span><span>·</span><span>${esc(c.config?.url || "")}</span></div>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="text-link" data-action="test-conn" data-cid="${esc(c.id)}">测试</button>
+            <button type="button" class="text-link danger" data-action="del-conn" data-cid="${esc(c.id)}">删除</button>
+          </div>
+        </li>`
+      )
+      .join("");
+    const notifyListHtml = notifies
+      .map(
+        (c) => `
+        <li class="row-item">
+          <div class="row-main">
+            <div class="row-title">${esc(c.name)}</div>
+            <div class="row-sub"><span>${esc(c.config?.url || "")}</span></div>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="text-link" data-action="test-notify" data-cid="${esc(c.id)}">测试推送</button>
+            <button type="button" class="text-link danger" data-action="del-conn" data-cid="${esc(c.id)}">删除</button>
+          </div>
+        </li>`
+      )
+      .join("");
+    const peopleHtml = (d.people || [])
+      .map(
+        (p) => `
+        <li class="row-item">
+          <div class="row-main">
+            <div class="row-title">豆瓣博主 · ${esc(p.user_id)}</div>
+            <div class="row-sub"><span>≥ ${esc(String(p.min_stars || 4))} 星</span><span>·</span><span>${
+              p.initialized ? "已建立基线" : "等待首次同步"
+            }${p.message ? " · " + esc(p.message) : ""}</span></div>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="text-link" data-action="person-sync" data-pid="${esc(p.id)}">同步</button>
+            <button type="button" class="text-link" data-action="person-toggle" data-pid="${esc(p.id)}">${
+              p.enabled ? "暂停" : "启用"
+            }</button>
+            <button type="button" class="text-link danger" data-action="person-del" data-pid="${esc(p.id)}">取消关注</button>
+          </div>
+        </li>`
+      )
+      .join("");
     const baselineCount = (d.watchlist || []).filter(
       (w) => w.status === "baseline" || w.status === "needs_review"
     ).length;
@@ -3707,6 +3761,60 @@ volumes:
                 <input id="cd2-token" class="input" type="password" placeholder="CD2 API Token（可选）" />
                 <div class="btn-row">
                   <button type="submit" class="ghost btn-sm">保存 CD2 连接</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="sub-block">
+              <h4>下载器（qBittorrent / Aria2）</h4>
+              ${dlListHtml ? `<ul class="row-list">${dlListHtml}</ul>` : `<p class="help">接入后可在「影片去向」里选择本地下载器，豆瓣想看会自动推给它。</p>`}
+              <form id="add-downloader-form" class="stack">
+                <select id="dl-kind" class="select">
+                  <option value="qbittorrent">qBittorrent WebUI</option>
+                  <option value="aria2">Aria2 JSON-RPC</option>
+                </select>
+                <input id="dl-url" class="input" type="url" placeholder="http://192.168.1.10:8080（qB）或 ...:6800/jsonrpc" required />
+                <input id="dl-root" class="input" type="text" placeholder="下载目录（qB 可留空用默认；Aria2 例 /downloads）" />
+                <input id="dl-user" class="input" type="text" placeholder="qB 用户名（Aria2 留空）" />
+                <input id="dl-pass" class="input" type="password" placeholder="qB 密码 / Aria2 RPC 密钥" />
+                <div class="btn-row">
+                  <button type="submit" class="primary btn-sm">保存下载器</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="sub-block">
+              <h4>通知推送（飞书 / Telegram）</h4>
+              ${notifyListHtml ? `<ul class="row-list">${notifyListHtml}</ul>` : `<p class="help">任务完成、下载失败、豆瓣新片时推送到飞书机器人或 Telegram。</p>`}
+              <form id="add-notify-form" class="stack">
+                <select id="nt-kind" class="select">
+                  <option value="feishu">飞书 / Lark 自定义机器人 Webhook</option>
+                  <option value="telegram">Telegram Bot</option>
+                </select>
+                <input id="nt-url" class="input" type="url" placeholder="飞书 Webhook 地址 或 https://api.telegram.org/bot<TOKEN>/sendMessage" required />
+                <input id="nt-secret" class="input" type="password" placeholder="飞书签名密钥（可选）/ Telegram Bot Token" />
+                <input id="nt-chat" class="input" type="text" placeholder="Telegram chat_id（飞书留空）" />
+                <div class="btn-row">
+                  <button type="submit" class="primary btn-sm">保存通知</button>
+                  <button type="button" class="ghost btn-sm" data-action="test-notify">测试推送</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="sub-block">
+              <h4>Follow 豆瓣博主</h4>
+              ${peopleHtml ? `<ul class="row-list">${peopleHtml}</ul>` : `<p class="help">填入豆瓣影评人主页 ID，后台监测其新标记的高星电影并自动加入待入队列。</p>`}
+              <form id="add-person-form" class="stack">
+                <input id="person-input" class="input" type="text" placeholder="豆瓣博主主页链接 / App 分享文案 / 豆瓣 ID" required />
+                <div class="input-row">
+                  <select id="person-stars" class="select">
+                    <option value="5">只看 5 星</option>
+                    <option value="4" selected>4 星及以上</option>
+                    <option value="3">3 星及以上</option>
+                  </select>
+                </div>
+                <div class="btn-row">
+                  <button type="submit" class="primary btn-sm">关注并建立基线</button>
                 </div>
               </form>
             </div>
@@ -4633,6 +4741,48 @@ volumes:
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
+      } else if (action === "test-notify") {
+        const btn = e.target.closest("[data-action='test-notify']");
+        const cid = btn?.dataset?.cid;
+        try {
+          const r = await api("/api/notify/test", { method: "POST", body: cid ? { cid } : {} });
+          const first = (r.results || [])[0];
+          showToast(first?.ok ? "测试通知已发送" : first?.message || "发送失败");
+        } catch (err) {
+          showToast(sanitizeUserErrorMessage(err, "测试通知失败"));
+        }
+      } else if (action === "person-sync") {
+        const btn = e.target.closest("[data-action='person-sync']");
+        try {
+          await api(`/api/people/${encodeURIComponent(btn.dataset.pid)}/sync`, { method: "POST" });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          renderSettingsDialog({ openAdvanced: true });
+          showToast("已同步");
+        } catch (err) {
+          showToast(sanitizeUserErrorMessage(err, "同步失败"));
+        }
+      } else if (action === "person-toggle") {
+        const btn = e.target.closest("[data-action='person-toggle']");
+        try {
+          await api(`/api/people/${encodeURIComponent(btn.dataset.pid)}/toggle`, { method: "POST" });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          renderSettingsDialog({ openAdvanced: true });
+        } catch (err) {
+          showToast(sanitizeUserErrorMessage(err, "操作失败"));
+        }
+      } else if (action === "person-del") {
+        const btn = e.target.closest("[data-action='person-del']");
+        try {
+          await api(`/api/people/${encodeURIComponent(btn.dataset.pid)}`, { method: "DELETE" });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          renderSettingsDialog({ openAdvanced: true });
+          showToast("已取消关注");
+        } catch (err) {
+          showToast(sanitizeUserErrorMessage(err, "取消失败"));
+        }
       } else if (action === "del-conn") {
         if (btn.disabled) return;
         btn.disabled = true;
@@ -4832,6 +4982,82 @@ volumes:
         form.reset();
       } catch (err) {
         showToast(sanitizeUserErrorMessage(err, "提交失败"));
+      } finally {
+        if (submitBtn?.isConnected) submitBtn.disabled = false;
+      }
+    } else if (form.id === "add-downloader-form") {
+      e.preventDefault();
+      const submitBtn = form.querySelector('[type="submit"]');
+      if (submitBtn?.disabled) return;
+      const kind = $("#dl-kind").value;
+      const url = $("#dl-url").value.trim();
+      const root = $("#dl-root").value.trim();
+      const username = $("#dl-user").value.trim();
+      const password = $("#dl-pass").value.trim();
+      const config = { url };
+      if (root) config.root = root;
+      if (kind === "qbittorrent") {
+        if (username) config.username = username;
+        if (password) config.password = password;
+      } else if (password) {
+        config.token = password;
+      }
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        await api("/api/connections", {
+          method: "POST",
+          body: { name: kind === "qbittorrent" ? "qBittorrent" : "Aria2", kind, config, enabled: true },
+        });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        renderSettingsDialog({ openAdvanced: true });
+        showToast("下载器已保存");
+      } catch (err) {
+        showToast(sanitizeUserErrorMessage(err, "下载器保存失败"));
+      } finally {
+        if (submitBtn?.isConnected) submitBtn.disabled = false;
+      }
+    } else if (form.id === "add-notify-form") {
+      e.preventDefault();
+      const submitBtn = form.querySelector('[type="submit"]');
+      if (submitBtn?.disabled) return;
+      const kind = $("#nt-kind").value;
+      const url = $("#nt-url").value.trim();
+      const secret = $("#nt-secret").value.trim();
+      const chat = $("#nt-chat").value.trim();
+      const config = { url };
+      if (secret) config.secret = secret;
+      if (chat) config.chat_id = chat;
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        await api("/api/connections", {
+          method: "POST",
+          body: { name: kind === "feishu" ? "飞书通知" : "Telegram 通知", kind: "webhook", config, enabled: true },
+        });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        renderSettingsDialog({ openAdvanced: true });
+        showToast("通知已保存");
+      } catch (err) {
+        showToast(sanitizeUserErrorMessage(err, "通知保存失败"));
+      } finally {
+        if (submitBtn?.isConnected) submitBtn.disabled = false;
+      }
+    } else if (form.id === "add-person-form") {
+      e.preventDefault();
+      const submitBtn = form.querySelector('[type="submit"]');
+      if (submitBtn?.disabled) return;
+      const input = $("#person-input").value.trim();
+      const minStars = parseInt($("#person-stars").value, 10) || 4;
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const r = await api("/api/people", { method: "POST", body: { input, min_stars: minStars } });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        renderSettingsDialog({ openAdvanced: true });
+        showToast(r.person?.message ? "已关注：" + r.person.message : "已关注该博主");
+      } catch (err) {
+        showToast(sanitizeUserErrorMessage(err, "关注失败"));
       } finally {
         if (submitBtn?.isConnected) submitBtn.disabled = false;
       }

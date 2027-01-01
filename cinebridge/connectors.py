@@ -1083,6 +1083,31 @@ def choose_candidate(title, year, candidates, allow_single_episode: bool = True)
     return max(eligible, key=rank_key)
 
 
+def _douban_stars(item) -> int:
+    """Extract the 1-5 star rating of a Douban subject item (0 when unrated)."""
+    cls = None
+    rating = item.select_one(".rating")
+    if rating is not None:
+        for cand in rating.get("class") or []:
+            if re.fullmatch(r"rating\d", str(cand)):
+                cls = str(cand)
+                break
+    if not cls:
+        for el in item.select("[class]"):
+            for cand in el.get("class") or []:
+                if re.fullmatch(r"rating\d", str(cand)):
+                    cls = str(cand)
+                    break
+            if cls:
+                break
+    if not cls:
+        return 0
+    try:
+        return max(0, min(5, int(cls[-1])))
+    except ValueError:
+        return 0
+
+
 class DoubanSource:
     def __init__(self, http=None, sleep=time.sleep, allow_truncate=False):
         self._custom_http = http is not None
@@ -1235,6 +1260,7 @@ class DoubanSource:
                         continue
                     intro = item.select_one(".intro")
                     year = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", intro.get_text() if intro else "")
+                    stars = _douban_stars(item)
                     items.setdefault(
                         match[1],
                         {
@@ -1248,6 +1274,7 @@ class DoubanSource:
                                 if item.select_one(".date")
                                 else ""
                             ),
+                            "stars": stars,
                         },
                     )
                     status_ids.add(match[1])

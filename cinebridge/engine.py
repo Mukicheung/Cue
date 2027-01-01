@@ -20,16 +20,24 @@ from .connectors import (
     safe_poster_url,
 )
 from .core import is_safe_user_error, normalize_magnet
+from .downloaders import Aria2, Qbittorrent
+from .notify import Notifier
 from .p115 import P115AuthError, P115Direct
 
-DRIVE_KINDS = ("p115", "cd2")
+DRIVE_KINDS = ("p115", "cd2", "qbittorrent", "aria2")
+NOTIFY_KIND = "webhook"
 DEFAULT_PUBLIC_GATEWAY = "https://cue-api.nyork.cn"
 BUILTIN_SOURCE_ID = "builtin-gateway"
 
 
 def _default_downloader(connection):
-    if connection["kind"] == "p115":
+    kind = connection.get("kind")
+    if kind == "p115":
         return P115Direct(connection["config"])
+    if kind == "qbittorrent":
+        return Qbittorrent(connection["config"])
+    if kind == "aria2":
+        return Aria2(connection["config"])
     return CD2(connection["config"])
 
 
@@ -60,6 +68,25 @@ class Engine:
         self.stop_event.set()
         self.wake_event.set()
 
+    def notify(self, event: str, title: str, text: str, link: str = ""):
+        """Best-effort webhook fan-out; never raises into the engine loop."""
+        try:
+            if self.store.get_setting("notify_enabled", "1") == "0":
+                return
+            conns = [
+                c
+                for c in self.store.connections(private=True)
+                if c.get("kind") == NOTIFY_KIND and c.get("enabled") and not c.get("broken")
+            ]
+            for c in conns:
+                try:
+                    Notifier(c["config"]).send(title, text, link, event=event)
+                except Exception as exc:
+                    with contextlib.suppress(Exception):
+                        self.store.event(f"通知发送失败（{c.get('name', 'webhook')}）：{str(exc)[:80]}")
+        except Exception:
+            pass
+
     def _builtin_source_conn(self) -> dict:
         tok = (
             os.environ.get("CUE_DEFAULT_GATEWAY_TOKEN")
@@ -85,7 +112,7 @@ class Engine:
         active_sources = [
             c
             for c in self.store.connections(private=True)
-            if c["kind"] not in DRIVE_KINDS and c["enabled"]
+            if c["kind"] not in DRIVE_KINDS and c["kind"] != NOTIFY_KIND and c["enabled"]
         ]
         if not active_sources and self.default_gateway:
             active_sources = [self._builtin_source_conn()]
@@ -319,6 +346,12 @@ class Engine:
                                 message=done_msg,
                             ):
                                 self.store.event("任务完成，媒体文件已验证")
+                                with contextlib.suppress(Exception):
+                                    self.notify(
+                                        "task_completed",
+                                        "Cue · 影片入库完成",
+                                        f"{task.get('title', '影片')} 已下载并验证完成",
+                                    )
                         else:
                             tries = self._verify_retries.get(task["id"], 0) + 1
                             if tries >= 20:
@@ -337,12 +370,17 @@ class Engine:
                         )
                     elif status["status"] == "error":
                         self._verify_retries.pop(task["id"], None)
-                        err_msg = (
-                            "115 离线下载失败，可稍后重试"
-                            if connection.get("kind") == "p115"
-                            else "远端下载失败，请先处理 CD2 中的失败任务再重试"
-                        )
+                        err_msg = {
+                            "p115": "115 离线下载失败，可稍后重试",
+                            "cd2": "远端下载失败，请先处理 CD2 中的失败任务再重试",
+                        }.get(connection.get("kind"), "下载器报告任务失败，请检查下载器中的任务状态")
                         self._safe_update_polled_task(task["id"], status="failed", message=err_msg)
+                        with contextlib.suppress(Exception):
+                            self.notify(
+                                "task_failed",
+                                "Cue · 下载失败",
+                                f"{task.get('title', '影片')} 下载失败，请到任务列表处理",
+                            )
                 except P115AuthError as exc:
                     msg = str(exc) or "115 登录态已过期，请重新扫码绑定"
                     self._report_auth_expired(msg)
@@ -371,6 +409,7 @@ class Engine:
             else None
         )
         clean_nick = nickname or (snapshot.get("nickname", "") if isinstance(snapshot, dict) else "")
+        new_items: list[str] = []
         with self.store.write_db() as db:
             row_now = db.execute("SELECT data FROM subscriptions WHERE id=?", (sid,)).fetchone()
             if not row_now:
@@ -416,6 +455,8 @@ class Engine:
                         "UPDATE watchlist SET cover=? WHERE subscription_id=? AND subject_id=? AND cover!=?",
                         (cover, sid, item["subject_id"], cover),
                     )
+                if item_status == "waiting":
+                    new_items.append(item.get("title") or "未命名影片")
                 if item.get("title"):
                     # Backfill empty titles from v2.0.0 Douban selector bug without altering baseline/status.
                     db.execute(
@@ -451,6 +492,103 @@ class Engine:
                     message=f"已加载最新 {len(items)} 条，后台正在继续同步其余想看片单…",
                 )
             db.execute("UPDATE subscriptions SET data=? WHERE id=?", (json.dumps(latest_sub), sid))
+        if new_items and not baseline:
+            with contextlib.suppress(Exception):
+                sample = "、".join(new_items[:5])
+                more = f" 等 {len(new_items)} 部" if len(new_items) > 5 else ""
+                self.notify("watchlist_new", "Cue · 豆瓣新片入库队列", sample + more)
+
+    def sync_people(self, pid, manual: bool = True):
+        """Poll a followed Douban reviewer: new 4-star+ marks become watchlist items."""
+        cooldown = 15 if manual else 600
+        now = time.time()
+        with self.lock:
+            p = self.store.person(pid)
+            if not p:
+                raise ValueError("关注的豆瓣博主不存在")
+            if not manual and now < p.get("backoff_until", 0):
+                raise ValueError("豆瓣反爬退避冷却中，请稍后再试")
+            if not manual and now - p.get("last_attempt", 0) < cooldown:
+                raise ValueError("距离上次自动同步不足 10 分钟，请稍后再试")
+            prev_attempt = p.get("last_attempt", 0)
+            self.store.save_person(dict(p, last_attempt=now))
+            user_id = p["user_id"]
+            min_stars = int(p.get("min_stars") or 4)
+            statuses = list(p.get("statuses") or ["collect"])
+        source = DoubanSource(allow_truncate=True)
+        try:
+            if "on_preview" in inspect.signature(source.fetch).parameters:
+                items = source.fetch(user_id, statuses, on_preview=None)
+            else:
+                items = source.fetch(user_id, statuses)
+        except Exception as exc:
+            message = str(exc) if is_safe_user_error(exc) else "豆瓣访问失败，请检查公开片单与网络连接"
+            with self.lock:
+                cur = self.store.person(pid)
+                if cur:
+                    upd = {"message": message}
+                    if manual:
+                        upd["last_attempt"] = prev_attempt
+                    else:
+                        upd["last_attempt"] = now
+                        if isinstance(exc, DoubanRateLimitError):
+                            streak = int(cur.get("fail_streak") or 0) + 1
+                            upd["fail_streak"] = streak
+                            upd["backoff_until"] = time.time() + min(7200, 1800 * (2 ** min(streak - 1, 2)))
+                    self.store.save_person(dict(cur, **upd))
+            raise ValueError(message) from None
+        finally:
+            source.http.close()
+        # New items: only 4-star+ ratings, and only after the first (baseline) sync.
+        first_run = not self.store.person(pid).get("initialized")
+        added = []
+        with self.lock:
+            cur = self.store.person(pid)
+            if not cur:
+                return {"added": 0}
+            known = set(cur.get("known_subjects") or [])
+            for it in items:
+                stars = it.get("stars") or 0
+                sid = it.get("subject_id")
+                if not sid or sid in known:
+                    continue
+                known.add(sid)
+                if stars >= min_stars and not first_run:
+                    added.append(it)
+            cur = dict(cur, known_subjects=sorted(known)[:5000], initialized=True, last_poll=time.time(),
+                       backoff_until=0, fail_streak=0)
+            cur["message"] = f"已同步公开可见 {len(items)} 条；新增 {len(added)} 部"
+            self.store.save_person(cur)
+        sub = None
+        with self.lock:
+            subs = self.store.subscriptions()
+            sub = subs[0] if subs else None
+            if added and sub:
+                # Attach to the default wishlist subscription so the existing search/download pipeline picks them up.
+                self._ingest_from_person(sub["id"], added)
+        if added:
+            self.trigger_search_async()
+            with contextlib.suppress(Exception):
+                names = "、".join(str(a.get("title") or "") for a in added[:5])
+                self.notify("watchlist_new", "Cue · 豆瓣博主新片", names)
+        return {"added": len(added)}
+
+    def _ingest_from_person(self, sid, added):
+        with self.store.write_db() as db:
+            for it in added:
+                cover = safe_poster_url(it.get("cover", ""))
+                db.execute(
+                    "INSERT OR IGNORE INTO watchlist(id,subscription_id,subject_id,title,year,status,cover,last_search) "
+                    "VALUES (?,?,?,?,?,'waiting',?,0)",
+                    (
+                        uuid.uuid4().hex,
+                        sid,
+                        it["subject_id"],
+                        it.get("title") or "未命名影片",
+                        it.get("year"),
+                        cover,
+                    ),
+                )
 
     def trigger_search_async(self):
         self.wake()
@@ -756,6 +894,15 @@ class Engine:
                     ):
                         with contextlib.suppress(ValueError):
                             self.sync(sub["id"], manual=False)
+                for person in self.store.people():
+                    if (
+                        person.get("enabled")
+                        and person.get("initialized", True) is not None
+                        and now >= person.get("backoff_until", 0)
+                        and now - person.get("last_attempt", 0) >= 600
+                    ):
+                        with contextlib.suppress(ValueError):
+                            self.sync_people(person["id"], manual=False)
                 self.search_waiting()
                 self.store.cleanup_resources()
                 self.worker_error = ""

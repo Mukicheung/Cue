@@ -22,6 +22,8 @@ from starlette.requests import ClientDisconnect
 
 from . import __version__
 from .cd2 import CD2
+from .downloaders import Aria2, Qbittorrent
+from .notify import Notifier
 from .connectors import (
     _split_bilingual_segment,
     choose_candidate,
@@ -387,8 +389,15 @@ class Model(BaseModel):
 class Connection(Model):
     id: str | None = None
     name: str = Field(min_length=1, max_length=100)
-    kind: Literal["alist", "json", "cd2", "gateway", "p115"]
+    kind: Literal["alist", "json", "cd2", "gateway", "p115", "qbittorrent", "aria2", "webhook"]
     config: dict[str, str]
+    enabled: bool = True
+
+
+class PersonCreate(Model):
+    input: str = Field(min_length=1, max_length=1000)
+    min_stars: int = Field(default=4, ge=1, le=5)
+    statuses: list[Literal["wish", "do", "collect"]] = Field(default=["collect"], min_length=1, max_length=3)
     enabled: bool = True
 
 
@@ -488,7 +497,9 @@ def create_app(
     )
     # Optional zero-config bootstrap from environment variables for Docker / fnOS deployments.
     env_src_url = (os.environ.get("CUE_SOURCE_URL") or "").strip()
-    if not is_demo and env_src_url and not [c for c in store.connections() if c["kind"] not in DRIVE_KINDS]:
+    if not is_demo and env_src_url and not [
+        c for c in store.connections() if c["kind"] not in DRIVE_KINDS and c["kind"] != "webhook"
+    ]:
         env_kind = (os.environ.get("CUE_SOURCE_KIND") or "gateway").strip().lower()
         if env_kind in ("gateway", "alist", "json"):
             cfg = {"url": env_src_url}
@@ -893,6 +904,14 @@ def create_app(
             if set(cfg) - {"cookie", "root", "account", "uid"}:
                 raise ValueError("不支持的 115 配置字段")
             cfg["root"] = normalize_cloud_path(cfg.get("root"), default="/Cue影音")
+        elif body.kind == "webhook":
+            if set(cfg) - {"url", "secret", "chat_id", "events", "token", "root", "strip_prefix", "username", "password"}:
+                raise ValueError("不支持的通知配置字段")
+            cfg.pop("token", None)
+            cfg.pop("root", None)
+            cfg.pop("strip_prefix", None)
+            cfg.pop("username", None)
+            cfg.pop("password", None)
         else:
             if set(cfg) - {"url", "token", "root", "strip_prefix", "username", "password"}:
                 raise ValueError("不支持的连接配置字段")
@@ -928,6 +947,19 @@ def create_app(
                 adapter = CD2(c["config"])
                 entries = adapter.ls(c["config"].get("root", "/"))
                 return {"ok": True, "message": f"目录可读，共 {len(entries)} 个条目；写入能力在下载时验证"}
+            if c["kind"] == "qbittorrent":
+                adapter = Qbittorrent(c["config"])
+                adapter._login()
+                r = adapter.http.get("/api/v2/app/version")
+                if r.status_code != 200:
+                    raise ValueError("qBittorrent 版本查询失败")
+                return {"ok": True, "message": f"已连上 qBittorrent {r.text.strip()[:20]}"}
+            if c["kind"] == "aria2":
+                adapter = Aria2(c["config"])
+                ver = adapter._call("aria2.getVersion", adapter._token())
+                return {"ok": True, "message": f"已连上 Aria2 {str((ver or {}).get('version', ''))}"}
+            if c["kind"] == "webhook":
+                return {"ok": True, "message": "通知地址已保存；发送测试推送请点「测试通知」"}
             adapter = engine.source(c)
             adapter.search("__cinebridge_connection_test__")
             return {"ok": True, "message": "资源源可访问"}
@@ -940,6 +972,85 @@ def create_app(
                     adapter.close()
                 elif hasattr(adapter, "http"):
                     adapter.http.close()
+
+    @app.post("/api/notify/test")
+    def notify_test(body: dict | None = None):
+        _guard_demo()
+        body = body or {}
+        conns = [
+            c for c in store.connections(private=True)
+            if c.get("kind") == "webhook" and c.get("enabled") and not c.get("broken")
+        ]
+        if body.get("cid"):
+            conns = [c for c in conns if c["id"] == body["cid"]]
+        if not conns:
+            raise ValueError("还没有配置可用的通知（飞书 / Telegram）")
+        results = []
+        for c in conns:
+            try:
+                Notifier(c["config"]).send(
+                    "Cue · 测试推送",
+                    "这是一条来自 Cue 的测试通知，收到说明配置成功。",
+                    event="",
+                )
+                results.append({"id": c["id"], "name": c.get("name", ""), "ok": True})
+            except Exception as exc:
+                results.append({"id": c["id"], "name": c.get("name", ""), "ok": False, "message": str(exc)[:160]})
+        return {"results": results}
+
+    # ---------- Douban reviewer follow ----------
+    @app.get("/api/people")
+    def people_list():
+        return [] if is_demo else store.people()
+
+    @app.post("/api/people")
+    def people_create(body: PersonCreate):
+        _guard_demo()
+        uid = extract_douban_user_id(body.input)
+        with engine.lock:
+            existing = [p for p in store.people() if p["user_id"] == uid]
+            if existing:
+                raise ValueError("已经在关注这位豆瓣博主")
+            person = store.save_person(
+                {
+                    "user_id": uid,
+                    "min_stars": body.min_stars,
+                    "statuses": body.statuses,
+                    "enabled": body.enabled,
+                    "initialized": False,
+                    "last_attempt": 0,
+                }
+            )
+        try:
+            engine.sync_people(person["id"], manual=True)
+        except Exception as exc:
+            store.save_person(dict(store.person(person["id"]) or person, message=str(exc)[:200]))
+        return {"person": store.person(person["id"])}
+
+    @app.post("/api/people/{pid}/sync")
+    def people_sync(pid: str):
+        _guard_demo()
+        try:
+            engine.sync_people(pid, manual=True)
+        except Exception as exc:
+            raise ValueError(str(exc)) from None
+        return store.person(pid)
+
+    @app.post("/api/people/{pid}/toggle")
+    def people_toggle(pid: str):
+        _guard_demo()
+        with engine.lock:
+            p = store.person(pid)
+            if not p:
+                raise ValueError("关注的豆瓣博主不存在")
+            return store.save_person(dict(p, enabled=not p.get("enabled", True)))
+
+    @app.delete("/api/people/{pid}")
+    def people_delete(pid: str):
+        _guard_demo()
+        with engine.lock:
+            store.delete_person(pid)
+        return {"ok": True}
 
     @app.get("/api/search")
     def search(q: str = ""):
@@ -1298,12 +1409,15 @@ def create_app(
                 "sources": [],
                 "connections": [],
                 "douban": None,
+                "people": [],
+                "notify_enabled": False,
                 "watchlist": [],
                 "tasks": [],
                 "worker": {"enabled": False, "last_tick": 0, "message": ""},
             }
         conns = store.connections()
-        sources = [c for c in conns if c["kind"] not in DRIVE_KINDS and c["enabled"]]
+        notify_conns = [c for c in conns if c["kind"] == "webhook"]
+        sources = [c for c in conns if c["kind"] not in DRIVE_KINDS and c["kind"] != "webhook" and c["enabled"]]
         drive = _active_drive(conns)
         subs = store.subscriptions()
         mode = store.get_setting("mode", "")
@@ -1329,8 +1443,11 @@ def create_app(
             "has_source": has_source,
             "drive": drive,
             "sources": sources,
+            "notify": [{"id": c["id"], "name": c["name"], "enabled": bool(c["enabled"]), "url": c["config"].get("url", "")} for c in notify_conns],
             "connections": conns,
             "douban": subs[0] if subs else None,
+            "people": store.people(),
+            "notify_enabled": store.get_setting("notify_enabled", "1") != "0",
             "watchlist": wl,
             "tasks": store.tasks(),
             "worker": {"enabled": worker, "last_tick": engine.last_tick, "message": engine.worker_error},
@@ -1737,6 +1854,10 @@ def create_app(
                 for c in conns
             ],
             "subscriptions": len(store.subscriptions()),
+            "people": [
+                {"user_id": p.get("user_id", ""), "min_stars": p.get("min_stars"), "enabled": bool(p.get("enabled"))}
+                for p in store.people()
+            ],
             "tasks_summary": dict(Counter(t["status"] for t in store.tasks())),
             "worker_error": engine.worker_error,
             "recent_events": [e["message"] for e in store.events()[:12]],
