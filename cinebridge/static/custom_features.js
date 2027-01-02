@@ -29,6 +29,7 @@
     drawerLoading: false,
     drawerError: "",
     drawerShowInvalid: false,
+    savedUrls: new Set(),
   };
 
   function esc(s) {
@@ -80,37 +81,43 @@
   }
 
   let toastTimer = null;
+  let toastFadeTimer = null;
   function toast(msg) {
+    let clean = String(msg || "").replace(/https?:\/\/[^\s]+/g, "").replace(/\s+/g, " ").trim();
+    if (clean.length > 110) clean = clean.slice(0, 110).trimEnd() + "…";
+    if (!clean) clean = "操作已完成";
+
+    // 挂载到当前最上层打开的模态 <dialog> 内部，确保在浏览器 top layer 不被弹窗遮挡
+    const openDialogs = Array.from(document.querySelectorAll("dialog[open]")).filter((d) => !d.hasAttribute("popover"));
+    const host = openDialogs.length ? openDialogs[openDialogs.length - 1] : document.body;
+
     let t = document.getElementById("cue-ext-toast");
     if (!t) {
       t = document.createElement("div");
       t.id = "cue-ext-toast";
-      t.style.cssText =
-        "position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:2147483647;" +
-        "max-width:82vw;padding:10px 16px;border-radius:12px;background:rgba(28,22,16,.96);color:#fff;" +
-        "font-size:13px;line-height:1.5;box-shadow:0 8px 30px rgba(0,0,0,.35);pointer-events:none;transition:opacity .2s;";
-      document.body.appendChild(t);
     }
-    // 放到当前打开的原生顶层对话框里也能显示（popover 置顶）
-    try { t.popover = "manual"; } catch {}
-    if (t.popover && !t.isConnected) document.body.appendChild(t);
-    if (t.popover && typeof t.showPopover === "function") {
-      try { t.showPopover(); } catch {}
-    }
-    let clean = String(msg || "").replace(/https?:\/\/[^\s]+/g, "").replace(/\s+/g, " ").trim();
-    if (clean.length > 90) clean = clean.slice(0, 90).trimEnd() + "…";
+    host.appendChild(t);
+
+    const isErr = /失败|错误|超时|未登录|未授权|无效|请先|尚未/.test(clean);
+    t.style.cssText =
+      "position:fixed;left:50%;bottom:32px;transform:translateX(-50%);z-index:2147483647;" +
+      "max-width:86vw;padding:12px 18px;border-radius:12px;color:#fff;font-size:14px;line-height:1.5;" +
+      "box-shadow:0 12px 36px rgba(0,0,0,.45);pointer-events:none;font-weight:600;transition:opacity .3s;" +
+      (isErr
+        ? "background:rgba(92,26,26,.97);border:1px solid rgba(255,110,110,.6);"
+        : "background:rgba(18,58,38,.97);border:1px solid rgba(80,220,150,.6);");
     t.textContent = clean;
-    t.style.opacity = "1";
     t.hidden = false;
+    t.style.opacity = "0";
+    void t.offsetWidth;
+    t.style.opacity = "1";
     if (toastTimer) clearTimeout(toastTimer);
+    if (toastFadeTimer) clearTimeout(toastFadeTimer);
     toastTimer = setTimeout(() => {
-      if (!t.isConnected) return;
-      if (t.popover && typeof t.hidePopover === "function") {
-        try { t.hidePopover(); } catch {}
-      }
+      if (!t || !t.isConnected) return;
       t.style.opacity = "0";
-      setTimeout(() => { if (t) t.hidden = true; }, 220);
-    }, 3600);
+      toastFadeTimer = setTimeout(() => { if (t) t.hidden = true; }, 320);
+    }, 6000);
   }
 
   async function copyText(text) {
@@ -145,7 +152,7 @@
         <span class="help">${opts.hasCookie ? "账号已连接，可直接一键转存" : "未连接账号：可点「打开链接」保存，或去设置一键授权后转存"}</span>
         <div class="btn-row">
           <button type="button" class="ghost btn-sm" data-ext-action="quark-toggle-invalid" ${scopeAttr}>${showInvalid ? "隐藏已失效" : `显示已失效${totalInvalid ? ` (${totalInvalid})` : ""}`}</button>
-          <button type="button" class="ghost btn-sm" data-ext-action="open-settings">Cookie / 转存设置</button>
+          <button type="button" class="ghost btn-sm" data-ext-action="open-settings">授权 / 转存设置</button>
         </div>
       </div>`;
     if (!list.length) {
@@ -161,14 +168,15 @@
         ? `<span class="badge ok">有效</span>`
         : `<span class="badge">未确认</span>`;
       const pwdBadge = it.password ? `<span class="badge">提取码 ${esc(it.password)}</span>` : "";
+      const isSaved = S.savedUrls.has(it.url);
       return `
         <li class="row-item">
           <div class="row-main">
             <div class="row-title">${esc(it.title)}</div>
-            <div class="row-sub">${vBadge}${tags.join("")}${pwdBadge}${it.datetime ? `<span class="num">${esc(String(it.datetime).slice(0, 10))}</span>` : ""}</div>
+            <div class="row-sub">${isSaved ? `<span class="badge ok">已转存</span>` : ""}${vBadge}${tags.join("")}${pwdBadge}${it.datetime ? `<span class="num">${esc(String(it.datetime).slice(0, 10))}</span>` : ""}</div>
           </div>
           <div class="row-actions">
-            <button type="button" class="primary btn-sm" data-ext-action="quark-save" data-url="${esc(it.url)}" data-pwd="${esc(it.password || "")}">一键转存</button>
+            <button type="button" class="primary btn-sm" data-ext-action="quark-save" data-url="${esc(it.url)}" data-pwd="${esc(it.password || "")}">${isSaved ? "再次转存" : "一键转存"}</button>
             <button type="button" class="text-link" data-ext-action="quark-open" data-url="${esc(it.url)}" data-pwd="${esc(it.password || "")}">打开链接 ›</button>
           </div>
         </li>`;
@@ -411,23 +419,40 @@
 
   async function saveQuarkShare(btn) {
     const url = btn.dataset.url || "";
-    const password = btn.dataset.pwd || "";
+    const password = btn.getAttribute("data-pwd") || "";
     const wid = btn.dataset.wid || "";
     btn.disabled = true;
-    const old = btn.textContent;
     btn.textContent = "转存中…";
+    let doneOk = false;
     try {
       const res = await apiFetch("/api/quark/save", { url, password, wid });
-      toast(res.message || "已转存到你的夸克");
+      doneOk = true;
+      S.savedUrls.add(url);
+      const msg = res.message || `已转存到你的夸克「${res.folder || "默认目录"}」`;
+      toast(msg);
       if (wid) {
         const row = S.watch.items.find((x) => x.wid === wid);
         if (row) row.saved_at = Date.now() / 1000;
         renderWatchList();
+      } else {
+        // 原地给当前卡片加「已转存」标记，不打断滚动位置
+        const li = btn.closest("li.row-item");
+        const sub = li ? li.querySelector(".row-sub") : null;
+        if (sub && !sub.querySelector('[data-ext-saved-badge="1"]')) {
+          const b = document.createElement("span");
+          b.className = "badge ok";
+          b.setAttribute("data-ext-saved-badge", "1");
+          b.textContent = "已转存";
+          sub.appendChild(b);
+        }
       }
     } catch (err) {
       toast(err.message);
     } finally {
-      if (btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = doneOk ? "再次转存" : "一键转存";
+      }
     }
   }
 
