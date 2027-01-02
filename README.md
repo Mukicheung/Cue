@@ -21,7 +21,7 @@
 
 - **开箱即搜，免 PT 邀请码免配索引器**：打开即见 120Hz 弹簧物理 3D 弧形海报流舞台与搜索栏，自动解析 `4K UHD`、`REMUX 无损原盘`、`杜比视界 (Dolby Vision)`、`杜比全景声 (Atmos)`、`HDR10+`、`中文字幕` 结构化标签与体积；高阶玩家也可随时接入私有 AList / OpenList / JSON 源。
 - **豆瓣「想看」无感自动追更**：填入豆瓣主页链接（首次仅建立历史基线，不误下旧片），之后手机刷豆瓣点一下「想看」，后台自动挑选最优 4K 版本入库。
-- **115 网盘原生扫码离线秒存**：手机 115 App 扫码直连自动创建离线下载任务，配合飞牛影视、极影视、绿联影视中心、VidHub、Infuse、Emby、Jellyfin、Plex 自动刮削中文海报墙、演职员表与字幕。
+- **115 / 夸克网盘原生扫码离线秒存**：手机 115 App 或夸克 App 扫码直连自动创建离线下载任务，配合飞牛影视、极影视、绿联影视中心、VidHub、Infuse、Emby、Jellyfin、Plex 自动刮削中文海报墙、演职员表与字幕。
 - **无 NAS / 无网盘同样可用**：一键切换为「纯复制磁力」模式，直接输出去重后的高清磁力链接交由本地 qBittorrent、Transmission、Aria2 或迅雷下载。
 
 ---
@@ -33,7 +33,7 @@ Cue 负责「自动发现新片 + 优选 4K 片源 + 推入存储目录」，与
 - **成品 NAS 系统**：飞牛 NAS（fnOS）、极空间（ZSpace ZOS，如 Z4Pro / Z423 / Z2Ultra 等支持 Docker 机型）、绿联 NAS（UGREEN NASync / UGOS Pro，如 DXP4800 系列）、群晖（Synology DSM）、威联通（QNAP QTS）、铁威马（TerraMaster TOS）。
 - **自组 NAS、软路由与电脑**：macOS（Apple Silicon / Intel）、Windows 10 / 11、Linux（Ubuntu / Debian）、Unraid、TrueNAS Scale、CasaOS、1Panel、Proxmox VE（PVE）、iStoreOS / OpenWrt 软路由、N100 迷你主机、Mac mini。
 - **海报墙刮削与播放软件**：飞牛影视（FnMovie）、极空间极影视、绿联影视中心、VidHub（Android TV 安卓电视 / Apple TV / iOS / macOS）、Infuse（Apple TV / iPhone / iPad / Mac）、Emby、Jellyfin、Plex、Kodi、网易爆米花（Filmly）。
-- **存储与下载方式**：115 网盘 / 115 生活（扫码直连离线下载）、CloudDrive2（CD2）挂载目录、本地硬盘直下（qBittorrent / Aria2 / Transmission / 迅雷）。
+- **存储与下载方式**：115 网盘 / 115 生活（扫码直连离线下载）、夸克网盘（扫码直连离线下载）、CloudDrive2（CD2）挂载目录、本地硬盘直下（qBittorrent / Aria2 / Transmission / 迅雷）。
 
 ```mermaid
 flowchart LR
@@ -48,8 +48,8 @@ flowchart LR
         C2["4K / 杜比视界 / 原盘优选与 InfoHash 去重"]
     end
 
-    subgraph OUT_A["路线 A：115 网盘 + 海报墙直链秒播（推荐）"]
-        A1["115 网盘原生扫码离线入库"]
+    subgraph OUT_A["路线 A：115 / 夸克网盘 + 海报墙直链秒播（推荐）"]
+        A1["115 / 夸克网盘原生扫码离线入库"]
         A2["飞牛影视 / 极影视 / 绿联影视 / VidHub / Infuse / Jellyfin"]
         A3["电视 / 投影仪 / Apple TV / 平板 4K 秒播"]
     end
@@ -160,7 +160,7 @@ docker run -d \
 ### 首次打开只需配两步
 
 1. **绑定豆瓣「想看」**：粘贴你的豆瓣个人主页链接（支持网页 URL、手机豆瓣 App 分享文本或豆瓣 ID），也可跳过直接当搜片台使用。
-2. **选择影片去向**：有 115 网盘选「扫码绑定 115」（默认存入 `/Cue影音`）；无网盘选「纯复制磁力」。
+2. **选择影片去向**：有 115 或夸克网盘选「网盘全自动」，切换到对应网盘标签后扫码绑定（默认存入 `/Cue影音`）；无网盘选「纯复制磁力」。
 
 ![Cue 本地设置与双模式引导](./docs/assets/preview-settings-setup.webp)
 
@@ -173,6 +173,7 @@ Cue 负责把电影自动塞进你 115 网盘的指定文件夹（默认 `/Cue�
 - **绿联 NAS（UGOS Pro）**：在 Docker 中通过 OpenList / AList 或 CloudDrive2 挂载 115 `/Cue影音`（或生成 `.strm` 本地索引目录）→ 打开绿联「**影视中心**」将该目录加入媒体库自动刮削播放。
 - **没有 NAS（只有安卓电视 / Apple TV / 投影仪 / 平板）**：用家里电脑跑 Cue 负责往 115 里离线塞片（不占电脑本地硬盘）→ 电视或盒子上直接装 **VidHub TV 版**（Apple TV / iPad 也可装 **VidHub** 或 **Infuse**），在播放器里直接登录挂载 115 的 `/Cue影音` 文件夹，不用买 NAS 也能直接出海报墙播 4K 原盘。
 - **群晖 / 威联通 / Unraid**：用 CloudDrive2 将 115 映射为本地目录后，在 Emby / Jellyfin / Plex 媒体库中添加该目录即可。
+- **VidHub / Infuse（夸克网盘直连）**：Cue 设置中的「VidHub / Infuse WebDAV 挂载」会显示只读 WebDAV 地址（`http://电脑或NAS的局域网IP:8766/dav`）。在 VidHub「文件源 → 添加文件源 → WebDAV」填入该地址即可直接浏览已绑定的夸克网盘与 `/Cue影音`，无需再部署 AList；局域网与 Tailscale 免密，外网访问时用户名随意、密码填 Cue 的外网访问密码。
 
 ---
 
@@ -232,4 +233,4 @@ Cue 采用纯 Python（FastAPI + SQLite + 原生无构建前端）极简架构�
 
 ## License
 
-基于 [MIT License](./LICENSE) 开源。架构与网关协议文档详见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 与 [`docs/CLOUD-GATEWAY.md`](./docs/CLOUD-GATEWAY.md)。
+基于 [Apache License 2.0](./LICENSE) 开源。本仓库是 [`Mukicheung/Cue`](https://github.com/Mukicheung/Cue) 的修改版本（fork），主要增加原生夸克网盘、只读 WebDAV 挂载与删除后重新添加能力，以及本地 macOS 桌面客户端构建脚本；修改说明与归属声明见 [`NOTICE`](./NOTICE)。架构与网关协议文档详见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 与 [`docs/CLOUD-GATEWAY.md`](./docs/CLOUD-GATEWAY.md)。

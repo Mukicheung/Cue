@@ -24,6 +24,18 @@ HTTP redirects are not followed automatically: configure the final service URL.
 
 External services retain their respective names, software licenses and terms.
 
+## Quark Cloud Drive
+
+`quark.py` talks to Quark's public web endpoints directly: QR login via the
+`uop.quark.cn` CAS ticket flow (poll token status, exchange service ticket at
+`pan.quark.cn/account/info`, then complete `__puus` via `/config` or a directory
+read), file listing and folder creation on `drive.quark.cn/1/clouddrive`, task
+polling via `/task?task_id=`, and offline magnet parse/submit under
+`/offline/download/parse|submit`. Offline payloads use Quark's published `wg`
+content envelope (two-byte secure number 14100 + AES-128-CBC with the public
+protocol key, `X-U-Content-Encoding: wg`). QR codes are rendered locally by the
+pure-Python encoder in `qr.py`; no third-party QR service is contacted.
+
 Local iteration: use paginated `ListAllOfflineFiles` for task polling, with a bounded scan that resumes between polls. Legacy listing is only used when the server reports UNIMPLEMENTED. Optional `strip_prefix` maps search-index paths to the filesystem namespace; its value is user configuration.
 
 Optional locally configured AList username/password can renew an expired session through `/api/auth/login`. Credentials remain encrypted and are excluded from connection responses. This uses the user-configured service, with no shared endpoint.

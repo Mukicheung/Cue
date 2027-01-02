@@ -1,0 +1,16 @@
+Cue (modified fork)
+
+This repository is a modified fork of Cue:
+  https://github.com/Mukicheung/Cue
+
+The original project and this modified version are licensed under the
+Apache License, Version 2.0. See the LICENSE file for the full license text.
+
+Modifications in this fork:
+- Native Quark Cloud Drive integration (QR login, folder management,
+  offline magnet transfer, and media verification).
+- Read-only WebDAV mount backed by Quark Cloud Drive, including segmented
+  parallel streaming for smoother playback.
+- Automatic detection of resources deleted from Quark Cloud Drive and a
+  "re-add" flow to submit them again.
+- Local macOS desktop app build script and icon renderer (Cue.app).
