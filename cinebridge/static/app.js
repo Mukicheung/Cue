@@ -323,6 +323,7 @@
     setupMode: "115",
     settingsMode: "115",
     qrApp: "alipaymini",
+    qrKind: "115",
     qr: null,
     qrScope: "",
     qrTimer: null,
@@ -343,6 +344,85 @@
     if (len <= 0) return 0;
     if (len >= 8) return 0;
     return Math.floor((len - 1) / 2);
+  }
+
+  function currentDriveMode(mode = state.data?.mode) {
+    return mode === "115" || mode === "quark" ? mode : "";
+  }
+
+  function driveUiName(mode = state.data?.mode) {
+    return mode === "quark" ? "夸克" : "115";
+  }
+
+  function driveNameToMode(kind) {
+    return kind === "quark" ? "quark" : "115";
+  }
+
+  function defaultDriveSetupMode(data) {
+    if (!data) return "115";
+    if (data.mode === "quark" && data.has_quark) return "quark";
+    if (data.mode === "115" && data.has_115) return "115";
+    if (data.mode === "magnet") return "magnet";
+    if (data.has_115) return "115";
+    if (data.has_quark) return "quark";
+    return data.mode || "magnet";
+  }
+
+  function connForDrive(data, kind) {
+    const conns = data?.connections || [];
+    if (kind === "quark") {
+      return conns.find((c) => c.kind === "quark") || (data?.drive?.kind === "quark" ? data.drive : null);
+    }
+    return (
+      conns.find((c) => c.kind === "p115" || c.kind === "cd2") ||
+      (data?.drive && data.drive.kind !== "quark" ? data.drive : null)
+    );
+  }
+
+  function folderKindForScope(scope) {
+    const mode = scope === "setup" ? state.setupMode : state.settingsMode;
+    return mode === "quark" ? "quark" : "115";
+  }
+
+  function folderApiBase(kind) {
+    return kind === "quark" ? "/api/quark" : "/api/115";
+  }
+
+  function redactCookieLike(text) {
+    return String(text || "").replace(
+      /(__pus|__puus|__uid|__kps|ctoken|cookie)\s*[=:]\s*[^;\s]+/gi,
+      "$1=***"
+    );
+  }
+
+  function quarkCookieFormHtml(scope) {
+    const id = scope === "setup" ? "setup-quark-cookie-input" : "settings-quark-cookie-input";
+    return `
+      <form id="quark-cookie-form" class="stack quark-bind-form" data-scope="${esc(scope)}">
+        <label class="field-label" for="${id}">或粘贴夸克网页 Cookie</label>
+        <div class="input-row">
+          <input id="${id}" class="input" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 pan.quark.cn 登录后的 Cookie" aria-label="夸克网页 Cookie" />
+          <button type="submit" class="secondary btn-sm">用 Cookie 绑定</button>
+        </div>
+        <p class="help">Cookie 只用于本机加密保存，界面不会显示明文。</p>
+      </form>
+    `;
+  }
+
+  function quarkShareFormHtml(prefix) {
+    return `
+      <form id="${esc(prefix)}-quark-share-form" class="stack quark-share-form">
+        <label class="field-label" for="${esc(prefix)}-quark-share-url">提交夸克分享链接</label>
+        <input id="${esc(prefix)}-quark-share-url" class="input" type="text" data-share-url placeholder="https://pan.quark.cn/s/..." aria-label="夸克分享链接" />
+        <div class="input-row">
+          <input id="${esc(prefix)}-quark-share-title" class="input" type="text" data-share-title placeholder="片名（可选）" aria-label="分享片名" />
+          <input id="${esc(prefix)}-quark-share-passcode" class="input" type="text" data-share-passcode maxlength="16" placeholder="提取码（可选）" aria-label="分享提取码" />
+        </div>
+        <div class="btn-row">
+          <button type="submit" class="primary btn-sm">转存到夸克</button>
+        </div>
+      </form>
+    `;
   }
 
   /* ---------- 动态流体环境光场 Canvas 引擎（1.1s 绵长呼吸流转） ---------- */
@@ -759,6 +839,7 @@
     }
     base = (base || s)
       .split(/[\s._]+(?:2160p|1080[pi]|720p|480p|uhd|ultrahd|blu-?ray|web-?dl|webrip|bdrip|remux|bdmv|hdtv|hevc|x26[45]|h\.?26[45])\b/i)[0]
+      .replace(/^请回答[ ._]+((?:19|20)\d{2})$/, "请回答$1")
       .replace(/[\s._]+(?:19|20)\d{2}$/, "")
       .replace(/\s+公开短片验收$/, "")
       .replace(/([\u4e00-\u9fff])(?:4k|2160p|1080p|uhd)\b/gi, "$1")
@@ -1021,7 +1102,21 @@
     ) {
       return fallback;
     }
-    return msg;
+    return redactCookieLike(msg);
+  }
+
+  function readApiErrorDetail(payload, status) {
+    const detail = payload && payload.detail;
+    if (typeof detail === "string" && detail.trim()) return detail.trim();
+    if (Array.isArray(detail) && detail.length) {
+      const first = detail[0];
+      if (typeof first === "string" && first.trim()) return first.trim();
+      if (first && typeof first.msg === "string" && first.msg.trim()) return first.msg.trim();
+    }
+    if (detail && typeof detail === "object" && typeof detail.message === "string" && detail.message.trim()) {
+      return detail.message.trim();
+    }
+    return `请求失败（${status}）`;
   }
 
   async function api(path, options = {}) {
@@ -1048,7 +1143,7 @@
       if ((res.status === 401 || res.status === 403) && payload && payload.auth_required) {
         window.location.reload();
       }
-      const msg = (payload && payload.detail) || `请求失败（${res.status}）`;
+      const msg = readApiErrorDetail(payload, res.status);
       const err = new Error(msg);
       err.status = res.status;
       err.isHttpError = true;
@@ -1319,7 +1414,7 @@
     const remoteFlag = `${Boolean(data.remote_password_enabled)}:${Boolean(data.is_external_request)}:${data.lan_url || ""}`;
     const wh = data.webhook || {};
     const whFlag = `${wh.webhook_url || ""}:${Boolean(wh.has_webhook_secret)}:${Boolean(wh.webhook_include_meta)}`;
-    return `${data.mode}|${data.has_source}|${data.setup_done}|${remoteFlag}|${whFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
+    return `${data.mode}|${data.has_115}|${data.has_quark}|${data.has_source}|${data.setup_done}|${remoteFlag}|${whFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
   }
 
   /* ---------- 数据源构建（4K 精选 & 我的片单） ---------- */
@@ -1365,22 +1460,23 @@
   }
 
   function buildFeaturedDeck() {
-    const is115Mode = state.data?.mode === "115";
+    const driveMode = currentDriveMode();
+    const driveName = driveUiName(driveMode);
     const { byCleanTitle } = taskMaps();
     return FEATURED_FILMS.map((f) => {
-      const matchedTask = is115Mode ? byCleanTitle.get(cleanMovieTitle(f.title).toLowerCase()) : null;
+      const matchedTask = driveMode ? byCleanTitle.get(cleanMovieTitle(f.title).toLowerCase()) : null;
       let statusTone = "";
       let metaText = `${f.year} · ${f.spec}`;
-      if (is115Mode && matchedTask?.status === "completed") {
+      if (driveMode && matchedTask?.status === "completed") {
         statusTone = "ok";
-        metaText = `${f.year} · 已入库 115`;
+        metaText = `${f.year} · 已入库 ${driveName}`;
       } else if (
-        is115Mode &&
+        driveMode &&
         matchedTask &&
         ["queued", "submitted", "downloading", "downloaded"].includes(matchedTask.status)
       ) {
         statusTone = "blue";
-        metaText = `${f.year} · 正在存 115`;
+        metaText = `${f.year} · 正在存 ${driveName}`;
       }
       return {
         key: f.key,
@@ -1398,7 +1494,8 @@
   function buildMineDeck() {
     const d = state.data;
     if (!d) return [];
-    const is115Mode = d.mode === "115";
+    const driveMode = currentDriveMode(d.mode);
+    const driveName = driveUiName(driveMode);
     const items = [];
     const seenTitles = new Set();
     const wlByCleanTitle = new Map();
@@ -1408,7 +1505,7 @@
       if (ck && !wlByCleanTitle.has(ck)) wlByCleanTitle.set(ck, w);
     }
 
-    if (is115Mode) {
+    if (driveMode) {
       const bestTaskByClean = new Map();
       const orderedKeys = [];
       for (const t of d.tasks || []) {
@@ -1434,14 +1531,17 @@
           matchedWl?.poster || localMatch?.poster || makeFallbackPoster(clean, t.year || matchedWl?.year);
 
         let statusTone = "ok";
-        let statusMeta = "已入库 115";
+        let statusMeta = `已入库 ${driveName}`;
         if (t.status === "downloading") {
           const pct = Math.round(t.progress || 0);
           statusTone = "blue";
           statusMeta = `正在入库 ${pct}%`;
         } else if (["queued", "submitting", "submitted", "downloaded"].includes(t.status)) {
           statusTone = "blue";
-          statusMeta = "正在入库 115";
+          statusMeta = `正在入库 ${driveName}`;
+        } else if (t.status === "missing") {
+          statusTone = "";
+          statusMeta = "云端缺失";
         } else if (t.status === "failed") {
           statusTone = "";
           statusMeta = "入库失败";
@@ -1474,16 +1574,16 @@
       const ck = clean.toLowerCase();
       if (seenTitles.has(ck)) continue;
 
-      const linkedTask = is115Mode && w.task_id ? byId.get(w.task_id) : null;
+      const linkedTask = driveMode && w.task_id ? byId.get(w.task_id) : null;
       const localMatch = matchLocalPoster(w.title);
       const poster = w.poster || localMatch?.poster || makeFallbackPoster(clean, w.year);
 
       let statusTone = "";
       let statusMeta = "既往想看";
 
-      if (is115Mode && linkedTask?.status === "completed") {
+      if (driveMode && linkedTask?.status === "completed") {
         statusTone = "ok";
-        statusMeta = "已入库 115";
+        statusMeta = `已入库 ${driveName}`;
       } else if (w.status === "ready_magnet" && w.best_magnet) {
         const rTag = formatRes(w.best_resolution);
         statusTone = "ok";
@@ -1551,27 +1651,40 @@
       if (d.mode === "115") {
         if (d.has_115) {
           modeDot.classList.add("ok");
-          const acct = d.drive?.config?.account || d.drive?.name || "115";
+          const drive115 = connForDrive(d, "115");
+          const acct = drive115?.config?.account || drive115?.name || "115";
           modeLabel.textContent = "115 自动入库";
-          modePill.title = `${acct} · 保存到 ${d.drive?.config?.root || "/Cue影音"}`;
+          modePill.title = `${acct} · 保存到 ${drive115?.config?.root || "/Cue影音"}`;
         } else {
           modeDot.classList.add("warn");
           modeLabel.textContent = "连接 115";
           modePill.title = "点击扫码连接 115 网盘或切换纯复制磁力";
         }
+      } else if (d.mode === "quark") {
+        if (d.has_quark) {
+          modeDot.classList.add("ok");
+          const driveQuark = connForDrive(d, "quark");
+          const acct = driveQuark?.config?.account || driveQuark?.name || "夸克";
+          modeLabel.textContent = "夸克自动入库";
+          modePill.title = `${acct} · 保存到 ${driveQuark?.config?.root || "/Cue影音"}`;
+        } else {
+          modeDot.classList.add("warn");
+          modeLabel.textContent = "连接夸克";
+          modePill.title = "点击扫码或粘贴 Cookie 连接夸克网盘";
+        }
       } else {
         modeDot.classList.add("blue");
         modeLabel.textContent = "纯复制磁力";
-        modePill.title = "当前为纯复制磁力模式 · 点击可连接 115 网盘";
+        modePill.title = "当前为纯复制磁力模式 · 点击可连接 115 或夸克网盘";
       }
     }
 
     const runningTasks = (d.tasks || []).filter((t) =>
       ["queued", "submitting", "submitted", "downloading", "downloaded"].includes(t.status)
     );
-    const issueTasks = (d.tasks || []).filter((t) => t.status === "failed" || t.status === "needs_review");
+    const issueTasks = (d.tasks || []).filter((t) => ["failed","needs_review","missing"].includes(t.status));
     const tasksDot = $(".status-dot", tasksPill);
-    if (d.mode === "115" && !d.demo_mode && (runningTasks.length > 0 || issueTasks.length > 0)) {
+    if (currentDriveMode(d.mode) && !d.demo_mode && (runningTasks.length > 0 || issueTasks.length > 0)) {
       tasksPill.hidden = false;
       if (runningTasks.length > 0) {
         if (tasksDot) tasksDot.className = "status-dot blue";
@@ -1605,9 +1718,9 @@
     }
 
     if (openSheetLabel && openSheetBtn) {
-      if (d.mode === "115") {
+      if (currentDriveMode(d.mode)) {
         openSheetLabel.textContent = "列表 / 任务";
-        openSheetBtn.title = "查看豆瓣想看列表与 115 入库任务";
+        openSheetBtn.title = `查看豆瓣想看列表与 ${driveUiName(d.mode)} 入库任务`;
       } else {
         openSheetLabel.textContent = "列表";
         openSheetBtn.title = "查看想看片单列表";
@@ -1627,17 +1740,18 @@
     if (activeDeckKey() === "mine") {
       const wl = d.watchlist || [];
       const wlCount = wl.length;
-      if (d.mode === "115") {
+      if (currentDriveMode(d.mode)) {
+        const driveName = driveUiName(d.mode);
         const completedCount = (d.tasks || []).filter((t) => t.status === "completed").length;
         if (d.douban) {
-          return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部 · 已入 115 网盘 ${completedCount} 部`;
+          return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部 · 已入 ${driveName} 网盘 ${completedCount} 部`;
         }
         if (completedCount > 0) {
-          return `我的片库 · 已入 115 网盘 ${completedCount} 部`;
+          return `我的片库 · 已入 ${driveName} 网盘 ${completedCount} 部`;
         }
         return "绑定豆瓣或存入影片后，你的私人海报墙会自动呈现在这里";
       }
-      // 纯复制磁力模式：绝不显示任何 "115 网盘 0 部" 字样
+      // 纯复制磁力模式：绝不显示任何网盘入库计数
       if (d.douban) {
         const readyCount = wl.filter((w) => w.status === "ready_magnet" && w.best_magnet).length;
         const waitingCount = wl.filter((w) => w.status === "waiting").length;
@@ -1655,6 +1769,11 @@
       return d.has_115
         ? "在豆瓣点一下「想看」，自动收 4K / 1080P 高清片存入 115 网盘"
         : "点海报即刻搜 4K 高清片；连接 115 后可全自动离线入库";
+    }
+    if (d.mode === "quark") {
+      return d.has_quark
+        ? "在豆瓣点一下「想看」，自动收 4K / 1080P 高清片存入夸克网盘"
+        : "点海报即刻搜 4K 高清片；连接夸克后可全自动离线入库";
     }
     return "点任意海报即刻搜 4K / 1080P 高清片源，一键复制磁力链";
   }
@@ -2394,7 +2513,7 @@
     if (
       activeFilter &&
       state.drawerMode === "sheet" &&
-      (state.data?.mode !== "115" || state.sheetTab !== "tasks") &&
+      (!currentDriveMode(state.data?.mode) || state.sheetTab !== "tasks") &&
       state.data?.douban &&
       !state.data?.demo_mode
     ) {
@@ -2572,6 +2691,9 @@
 
     const mode = state.data?.mode || "magnet";
     const has115 = Boolean(state.data?.has_115);
+    const hasQuark = Boolean(state.data?.has_quark);
+    const driveMode = currentDriveMode(mode);
+    const driveName = driveUiName(driveMode);
     const { deduped, filtered } = getProcessedSearchItems();
     const { byId: tasksById, byHash: tasksByHash } = taskMaps();
 
@@ -2610,19 +2732,20 @@
         const copyBtnLabel = isWaitingCopy ? (knownMag ? "点此复制" : "获取中…") : "复制磁力";
         const copyBtnDisabled = isWaitingCopy && !knownMag ? " disabled" : "";
 
-        if (mode === "115") {
+        if (driveMode) {
+          const hasDrive = driveMode === "quark" ? hasQuark : has115;
           if (matchedTask && matchedTask.status === "completed") {
-            primaryBtn = `<span class="badge ok">已入库 115</span>`;
+            primaryBtn = `<span class="badge ok">已入库 ${driveName}</span>`;
           } else if (
             matchedTask &&
             ["queued", "submitting", "submitted", "downloading", "downloaded"].includes(matchedTask.status)
           ) {
             const pct = matchedTask.status === "downloading" ? ` ${Math.round(matchedTask.progress || 0)}%` : "";
-            primaryBtn = `<span class="badge blue num">正在存 115${pct}</span>`;
-          } else if (has115) {
-            primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-115" data-rid="${esc(it.id)}">存 115</button>`;
+            primaryBtn = `<span class="badge blue num">正在存 ${driveName}${pct}</span>`;
+          } else if (hasDrive) {
+            primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-drive" data-rid="${esc(it.id)}">存 ${driveName}</button>`;
           } else {
-            primaryBtn = `<button type="button" class="primary btn-sm" data-action="open-115-bind">连接 115</button>`;
+            primaryBtn = `<button type="button" class="primary btn-sm" data-action="open-drive-bind" data-mode="${esc(driveMode)}">连接 ${driveName}</button>`;
           }
           secondaryBtn = `<button type="button" class="text-link muted${copyBtnCls}" data-action="copy-magnet" data-rid="${esc(it.id)}" data-orig-label="复制磁力"${magAttr}${copyBtnDisabled}>${copyBtnLabel}</button>`;
         } else {
@@ -2676,6 +2799,7 @@
         <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭">×</button>
       </div>
       <div class="drawer-body">
+        ${mode === "quark" && hasQuark ? quarkShareFormHtml("search") : ""}
         ${errBanner}
         ${rows ? `<ul class="row-list ${animateRows ? "stagger-in" : ""}">${rows}</ul>` : emptyHtml}
       </div>
@@ -2687,7 +2811,8 @@
     if (!d) return "";
     const wl = d.watchlist || [];
     const sub = d.douban;
-    const is115Mode = d.mode === "115";
+    const driveMode = currentDriveMode(d.mode);
+    const driveName = driveUiName(driveMode);
     const kw = state.sheetFilter.trim().toLowerCase();
     const filteredWl = kw
       ? wl.filter(
@@ -2706,18 +2831,21 @@
       .map((w) => {
         const clean = cleanMovieTitle(w.title);
         const linked =
-          is115Mode && ((w.task_id && byId.get(w.task_id)) || byCleanTitle.get(clean.toLowerCase()));
+          driveMode && ((w.task_id && byId.get(w.task_id)) || byCleanTitle.get(clean.toLowerCase()));
 
         let badge = `<span class="badge">既往想看</span>`;
         let watchBtn = "";
         let extraBtn = `<button type="button" class="primary btn-sm" data-action="quick-search" data-title="${esc(clean)}">Cue 搜片</button>`;
 
-        if (is115Mode && linked) {
-          if (linked.status === "completed") {
-            badge = `<span class="badge ok">已入库 115</span>`;
+        if (driveMode && linked) {
+          if (linked.status === "missing") {
+            badge = '<span class="badge warn">云端缺失</span>';
+            watchBtn = `<button type="button" class="ghost btn-sm" data-action="task-retry" data-tid="${esc(linked.id)}">重新入库</button>`;
+          } else if (linked.status === "completed") {
+            badge = `<span class="badge ok">已入库 ${driveName}</span>`;
             extraBtn = `<button type="button" class="ghost btn-sm" data-action="quick-search" data-title="${esc(clean)}">重搜</button>`;
           } else if (["queued", "submitting", "submitted", "downloading", "downloaded"].includes(linked.status)) {
-            badge = `<span class="badge blue">正在存 115</span>`;
+            badge = `<span class="badge blue">正在存 ${driveName}</span>`;
             extraBtn = "";
           }
         } else if (w.status === "ready_magnet" && w.best_magnet) {
@@ -2754,13 +2882,14 @@
   function renderSheetDrawerHtml(animateRows = false) {
     const d = state.data;
     if (!d) return "";
-    const is115Mode = d.mode === "115";
+    const driveMode = currentDriveMode(d.mode);
+    const driveName = driveUiName(driveMode);
     const wl = d.watchlist || [];
     const tasks = (d.tasks || []).filter((t) => t.status !== "cancelled");
-    if (!is115Mode && state.sheetTab === "tasks") {
+    if (!driveMode && state.sheetTab === "tasks") {
       state.sheetTab = "watchlist";
     }
-    const isWl = !is115Mode || state.sheetTab !== "tasks";
+    const isWl = !driveMode || state.sheetTab !== "tasks";
     const sub = d.douban;
 
     let bodyHtml = "";
@@ -2818,11 +2947,22 @@
           let subInfoHtml = `<span>${esc(t.folder || t.message || "")}</span>`;
 
           if (t.status === "completed") {
-            badge = `<span class="badge ok">已入库 115</span>`;
+            badge = `<span class="badge ok">已入库 ${driveName}</span>`;
+            const isQuarkTask = t.downloader_id === connForDrive(d, "quark")?.id;
+            if (isQuarkTask && /命名|改名|整理/.test(t.message || "")) subInfoHtml = `<span>${esc(t.message)}</span>`;
             actions = `
+              ${isQuarkTask ? `<button type="button" class="text-link" data-action="check-cloud" data-tid="${esc(t.id)}">核对网盘</button>
+              <button type="button" class="text-link" data-action="rename-task" data-tid="${esc(t.id)}">预览改名</button>` : ""}
               <button type="button" class="text-link muted" data-action="focus-on-stage" data-key="task-${esc(t.id)}" data-clean="${esc(cleanMovieTitle(t.title).toLowerCase())}">舞台定位</button>
               <button type="button" class="text-link muted" data-action="task-delete" data-tid="${esc(t.id)}">移除记录</button>
             `;
+          } else if (t.status === "missing") {
+            badge = '<span class="badge warn">云端缺失</span>';
+            subInfoHtml = `<span>${esc(t.message)}</span>`;
+            actions = `
+              <button type="button" class="ghost btn-sm" data-action="task-retry" data-tid="${esc(t.id)}">重新入库</button>
+              <button type="button" class="text-link" data-action="check-cloud" data-tid="${esc(t.id)}">核对网盘</button>
+              <button type="button" class="text-link danger" data-action="task-delete" data-tid="${esc(t.id)}">移除记录</button>`;
           } else if (t.status === "downloading") {
             const pct = Math.max(0, Math.min(100, Math.round(t.progress || 0)));
             badge = `<span class="badge blue num">下载中 ${pct}%</span>`;
@@ -2833,7 +2973,7 @@
           } else if (t.status === "failed") {
             badge = `<span class="badge danger">失败</span>`;
             // 优先醒目展示真实 115 错误原因，不再被 t.folder 短路吞掉
-            subInfoHtml = `<span class="task-err-text">${esc(t.message || "提交失败，请检查 115 登录态或离线配额")}</span>`;
+            subInfoHtml = `<span class="task-err-text">${esc(t.message || `提交失败，请检查 ${driveName} 登录态或离线配额`)}</span>`;
             actions = `
               <button type="button" class="ghost btn-sm" data-action="task-retry" data-tid="${esc(t.id)}">重试</button>
               <button type="button" class="text-link danger" data-action="task-delete" data-tid="${esc(t.id)}">移除</button>
@@ -2860,17 +3000,20 @@
         })
         .join("");
 
-      bodyHtml = taskRows
-        ? `<ul class="row-list ${animateRows ? "stagger-in" : ""}">${taskRows}</ul>`
-        : `<div class="empty-row">暂无 115 入库记录，搜到影片点“存 115”后会出现在这里。</div>`;
+      const shareHtml = driveMode === "quark" && d.has_quark ? quarkShareFormHtml("sheet") : "";
+      bodyHtml = `${shareHtml}${
+        taskRows
+          ? `<ul class="row-list ${animateRows ? "stagger-in" : ""}">${taskRows}</ul>`
+          : `<div class="empty-row">暂无 ${driveName} 入库记录，搜到影片点“存 ${driveName}”${driveMode === "quark" ? "或提交夸克分享链接" : ""}后会出现在这里。</div>`
+      }`;
     }
 
-    const headerTitle = is115Mode ? "我的片单与入库" : "我的想看片单";
-    const tabsHtml = is115Mode
+    const headerTitle = driveMode ? "我的片单与入库" : "我的想看片单";
+    const tabsHtml = driveMode
       ? `
         <div class="segmented compact" role="tablist">
           <button type="button" class="${isWl ? "active" : ""}" data-action="sheet-tab" data-tab="watchlist">豆瓣想看 (${wl.length})</button>
-          <button type="button" class="${!isWl ? "active" : ""}" data-action="sheet-tab" data-tab="tasks">115 入库 (${tasks.length})</button>
+          <button type="button" class="${!isWl ? "active" : ""}" data-action="sheet-tab" data-tab="tasks">${driveName} 入库 (${tasks.length})</button>
         </div>
       `
       : `<span class="drawer-sub num">${sub ? `共 ${wl.length} 部` : ""}</span>`;
@@ -2894,11 +3037,11 @@
 
   function openSheetDrawer(tab = "watchlist") {
     state.returnToSheet = null;
-    state.sheetTab = state.data?.mode === "115" ? tab : "watchlist";
+    state.sheetTab = currentDriveMode(state.data?.mode) ? tab : "watchlist";
     openDrawerWithMode("sheet", renderSheetDrawerHtml(true), { historyDepth: 1 });
   }
 
-  /* ---------- 115 多通道扫码登录与目录浏览器 ---------- */
+  /* ---------- 115 / 夸克扫码登录与目录浏览器 ---------- */
 
   function isQrScopeMounted(scope) {
     return scope === "settings" ? Boolean(dialogEl && dialogEl.open && !state.dialogClosing) : state.view === "setup";
@@ -2913,22 +3056,47 @@
     state.qrPolling = false;
   }
 
+  function qrKindForScope(scope) {
+    const mode = scope === "setup" ? state.setupMode : state.settingsMode;
+    return mode === "quark" ? "quark" : "115";
+  }
+
+  function qrSessionKey(qr) {
+    if (!qr) return "";
+    return qr.kind === "quark" ? qr.token || "" : qr.uid || "";
+  }
+
   async function startQrLogin(scope, appChannel = state.qrApp) {
     stopQrPoll();
+    const kind = qrKindForScope(scope);
+    state.qrKind = kind;
     state.qrApp = appChannel || "alipaymini";
     const sessionId = state.qrSessionId;
     state.qrScope = scope;
-    state.qr = { loading: true, app: state.qrApp, statusText: "正在获取 115 登录二维码..." };
+    state.qr = {
+      loading: true,
+      kind,
+      app: state.qrApp,
+      statusText: kind === "quark" ? "正在获取夸克登录二维码..." : "正在获取 115 登录二维码...",
+    };
     refreshQrSlot();
     try {
-      const tok = await api("/api/115/qr/start", { method: "POST", body: { app: state.qrApp } });
+      const tok =
+        kind === "quark"
+          ? await api("/api/quark/qr/start", { method: "POST" })
+          : await api("/api/115/qr/start", { method: "POST", body: { app: state.qrApp } });
       if (sessionId !== state.qrSessionId || !isQrScopeMounted(scope)) return;
+      const imageUrl =
+        tok.image_url ||
+        (kind === "quark" ? `/api/quark/qr/image?token=${encodeURIComponent(tok.token || "")}` : "");
       state.qr = {
         ...tok,
+        image_url: imageUrl,
+        kind,
         loading: false,
         done: false,
         expired: false,
-        statusText: "打开手机 115 App 扫一扫",
+        statusText: kind === "quark" ? "打开手机夸克 App 扫一扫" : "打开手机 115 App 扫一扫",
       };
       refreshQrSlot();
       scheduleQrPoll(sessionId);
@@ -2957,31 +3125,43 @@
     }
     if (!state.qr || state.qr.done || state.qr.expired || state.qrPolling) return;
     state.qrPolling = true;
-    const currentUid = state.qr.uid;
+    const kind = state.qr.kind || state.qrKind || "115";
+    const currentKey = qrSessionKey(state.qr);
     const rootInput = $("#qr-root-input") || $("#settings-root-input") || $("#setup-root-input");
-    const rootVal = (rootInput && rootInput.value.trim()) || state.data?.drive?.config?.root || "/Cue影音";
+    const fallbackRoot =
+      kind === "quark"
+        ? connForDrive(state.data, "quark")?.config?.root
+        : connForDrive(state.data, "115")?.config?.root;
+    const rootVal = (rootInput && rootInput.value.trim()) || fallbackRoot || "/Cue影音";
     try {
-      const res = await api("/api/115/qr/poll", {
-        method: "POST",
-        body: {
-          uid: state.qr.uid,
-          time: state.qr.time,
-          sign: state.qr.sign,
-          app: state.qr.app,
-          root: rootVal,
-        },
-      });
-      if (sessionId !== state.qrSessionId || !state.qr || state.qr.uid !== currentUid) {
+      const res =
+        kind === "quark"
+          ? await api("/api/quark/qr/poll", {
+              method: "POST",
+              body: { token: state.qr.token, root: rootVal },
+            })
+          : await api("/api/115/qr/poll", {
+              method: "POST",
+              body: {
+                uid: state.qr.uid,
+                time: state.qr.time,
+                sign: state.qr.sign,
+                app: state.qr.app,
+                root: rootVal,
+              },
+            });
+      if (sessionId !== state.qrSessionId || !state.qr || qrSessionKey(state.qr) !== currentKey) {
         state.qrPolling = false;
         return;
       }
       if (res.state === "confirmed") {
         stopQrPoll();
-        state.qr = { done: true, account: res.account, statusText: `已连上 115（${res.account}）` };
+        const driveName = kind === "quark" ? "夸克" : "115";
+        state.qr = { done: true, account: res.account, statusText: `已连上 ${driveName}（${res.account}）` };
         await loadState({ silent: true });
-        state.settingsMode = state.data?.mode || "115";
+        state.settingsMode = state.data?.mode || driveNameToMode(kind);
         refreshLiveSurfaces();
-        showToast(`已绑定 115（${res.account}）`);
+        showToast(`已绑定 ${driveName}（${res.account}）`);
         if (scope === "settings") {
           if (dialogEl.open && !state.dialogClosing) {
             renderSettingsDialog({ preserveDrafts: true });
@@ -2998,19 +3178,29 @@
         refreshQrSlot();
         return;
       }
-      state.qr.statusText = res.message || "等待手机确认";
+      if (res.state === "scanned") {
+        state.qr.statusText = res.message || "已扫码，请在手机上确认登录";
+      } else {
+        state.qr.statusText = res.message || "等待手机确认";
+      }
       refreshQrSlot();
       state.qrPolling = false;
       scheduleQrPoll(sessionId);
     } catch (err) {
       state.qrPolling = false;
-      if (sessionId !== state.qrSessionId || !state.qr || state.qr.uid !== currentUid) return;
+      if (sessionId !== state.qrSessionId || !state.qr || qrSessionKey(state.qr) !== currentKey) return;
       // 仅后端明确返回 4xx 业务错误才终止二维码；Safari "Load failed" / Chrome "Failed to fetch" / Firefox "NetworkError" 等一切网络闪断均保持轮询
       if (err?.isHttpError && err.status >= 400 && err.status < 500) {
         stopQrPoll();
         state.qr.expired = true;
         state.qr.statusText = sanitizeUserErrorMessage(err, "二维码已失效，请点击刷新");
         refreshQrSlot();
+        return;
+      }
+      if (err?.isHttpError && (err.status === 502 || err.status === 503)) {
+        state.qr.statusText = sanitizeUserErrorMessage(err, "暂时无法连接夸克服务，请稍后重试");
+        refreshQrSlot();
+        scheduleQrPoll(sessionId);
         return;
       }
       state.qr.statusText = "网络波动，继续等待扫码...";
@@ -3033,6 +3223,7 @@
     }
     if (q.done) return `<div class="help ok">${esc(q.statusText)}</div>`;
 
+    const isQuarkQr = (q.kind || state.qrKind) === "quark";
     const channelOpts = QR_CHANNEL_OPTIONS.map(
       (opt) => `<option value="${esc(opt.value)}" ${state.qrApp === opt.value ? "selected" : ""}>${esc(opt.label)}</option>`
     ).join("");
@@ -3049,17 +3240,25 @@
     return `
       <div class="qr-panel">
         <div class="qr-frame">
-          <img class="qr-img" src="${esc(q.image_url)}" alt="115 登录二维码" loading="lazy" decoding="async" />
+          <img class="qr-img" src="${esc(q.image_url)}" alt="${isQuarkQr ? "夸克登录二维码" : "115 登录二维码"}" loading="lazy" decoding="async" />
           ${expiredOverlay}
         </div>
         <div class="qr-info">
           <div class="qr-status">${esc(q.statusText)}</div>
-          <div class="qr-channel-row">
+          ${
+            isQuarkQr
+              ? ""
+              : `<div class="qr-channel-row">
             <select id="qr-channel-select" class="select qr-channel-select" aria-label="115 登录通道">
               ${channelOpts}
             </select>
-          </div>
-          <div class="qr-hint">统一使用手机 115 App 扫一扫确认即可；默认小程序通道不会顶掉 NAS 上的网页或电视端会话。</div>
+          </div>`
+          }
+          <div class="qr-hint">${
+            isQuarkQr
+              ? "请使用手机夸克 App 扫一扫，并在手机上确认登录。二维码过期后可点击刷新。"
+              : "统一使用手机 115 App 扫一扫确认即可；默认小程序通道不会顶掉 NAS 上的网页或电视端会话。"
+          }</div>
           <div class="btn-row">
             <button type="button" class="ghost btn-sm" data-action="qr-retry">刷新二维码</button>
             <button type="button" class="text-link muted" data-action="qr-cancel">收起</button>
@@ -3076,13 +3275,15 @@
 
   async function openFolderBrowser(scope, path = "/") {
     const reqSeq = ++state.folderReqSeq;
-    state.folderBrowser = { scope, path, folders: [], loading: true, error: "" };
+    const kind = folderKindForScope(scope);
+    state.folderBrowser = { scope, kind, path, folders: [], loading: true, error: "" };
     refreshFolderSlot();
     try {
-      const res = await api(`/api/115/folders?path=${encodeURIComponent(path)}`);
+      const res = await api(`${folderApiBase(kind)}/folders?path=${encodeURIComponent(path)}`);
       if (reqSeq !== state.folderReqSeq) return;
       state.folderBrowser = {
         scope,
+        kind,
         path: res.path || "/",
         folders: res.folders || [],
         loading: false,
@@ -3092,6 +3293,7 @@
       if (reqSeq !== state.folderReqSeq) return;
       state.folderBrowser = {
         scope,
+        kind,
         path,
         folders: [],
         loading: false,
@@ -3111,7 +3313,10 @@
   function renderFolderBrowserHtml() {
     const fb = state.folderBrowser;
     if (!fb) return "";
-    if (fb.loading) return `<div class="folder-picker"><div class="help">正在读取 115 目录...</div></div>`;
+    if (fb.loading) {
+      const driveName = fb.kind === "quark" ? "夸克" : "115";
+      return `<div class="folder-picker"><div class="help">正在读取 ${driveName} 目录...</div></div>`;
+    }
     if (fb.error) return `<div class="folder-picker"><div class="help error">${esc(fb.error)}</div></div>`;
     const up = parentPath(fb.path);
     const items = fb.folders
@@ -3143,8 +3348,18 @@
   }
 
   function refreshFolderSlot() {
-    const slot = $("#folder-slot");
-    if (slot) slot.innerHTML = renderFolderBrowserHtml();
+    const root = dialogEl.open ? dialogEl : document;
+    const slot = $("#folder-slot", root);
+    if (!slot) return;
+    slot.setAttribute("aria-live", "polite");
+    slot.innerHTML = renderFolderBrowserHtml();
+    if (state.folderBrowser) {
+      requestAnimationFrame(() => {
+        if (slot.isConnected && slot.childElementCount) {
+          slot.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+      });
+    }
   }
 
   /* ---------- 两步极简引导视图（仅当 URL 显式 #setup 或从高级设置进入） ---------- */
@@ -3158,27 +3373,30 @@
     if (!d) return;
     const prevDoubanDraft = preserveDrafts ? $("#setup-douban-input")?.value : undefined;
     const doubanVal = prevDoubanDraft !== undefined ? prevDoubanDraft : d.douban ? d.douban.user_id : "";
-    const drive = d.drive;
-    const rootVal = drive?.config?.root || "/Cue影音";
     const is115 = state.setupMode === "115";
+    const isQuark = state.setupMode === "quark";
+    const drive115 = connForDrive(d, "115");
+    const driveQuark = connForDrive(d, "quark");
+    const rootVal115 = drive115?.config?.root || "/Cue影音";
+    const rootValQuark = driveQuark?.config?.root || "/Cue影音";
 
     const driveBlock = is115
-      ? drive
+      ? drive115
         ? `
           <div class="connected-bar">
             <div class="connected-title">
               <span class="status-dot ok" aria-hidden="true"></span>
-              <span>已连接 ${esc(drive.config?.account || drive.name)}</span>
+              <span>已连接 ${esc(drive115.config?.account || drive115.name)}</span>
             </div>
             <div class="row-actions">
               <button type="button" class="text-link" data-action="qr-start" data-scope="setup">重新扫码</button>
-              ${drive.kind === "p115" ? `<button type="button" class="text-link danger" data-action="unbind-115">解绑 115</button>` : ""}
+              ${drive115.kind === "p115" ? `<button type="button" class="text-link danger" data-action="unbind-115">解绑 115</button>` : ""}
             </div>
           </div>
           <div class="stack">
             <label class="field-label" for="setup-root-input">影片保存到 115 的哪个目录（飞牛影视或 Infuse 直接挂该目录）</label>
             <div class="input-row">
-              <input id="setup-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" />
+              <input id="setup-root-input" class="input" type="text" value="${esc(rootVal115)}" placeholder="/Cue影音" />
               <button type="button" class="ghost btn-sm" data-action="folder-browse" data-scope="setup">选择目录</button>
             </div>
           </div>
@@ -3188,12 +3406,45 @@
         : `
           <div class="step-desc">手机打开 115 App 扫一下码，自动把找到的 4K / 1080P 影片存进网盘目录，飞牛影视或 Infuse 就能直接看。</div>
           <div class="input-row">
-            <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="默认保存目录：/Cue影音" aria-label="115 保存目录" />
+            <input id="qr-root-input" class="input" type="text" value="${esc(rootVal115)}" placeholder="默认保存目录：/Cue影音" aria-label="115 保存目录" />
             <button type="button" class="primary" data-action="qr-start" data-scope="setup">扫码绑定 115</button>
           </div>
           <div id="qr-slot">${state.qrScope === "setup" ? renderQrBlockHtml() : ""}</div>
         `
-      : `
+      : isQuark
+        ? driveQuark
+          ? `
+          <div class="connected-bar">
+            <div class="connected-title">
+              <span class="status-dot ok" aria-hidden="true"></span>
+              <span>已连接 ${esc(driveQuark.config?.account || driveQuark.name)}</span>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="text-link" data-action="qr-start" data-scope="setup">重新扫码</button>
+              <button type="button" class="text-link danger" data-action="unbind-quark">解绑夸克</button>
+            </div>
+          </div>
+          <div class="stack">
+            <label class="field-label" for="setup-root-input">影片保存到夸克的哪个目录</label>
+            <div class="input-row">
+              <input id="setup-root-input" class="input" type="text" value="${esc(rootValQuark)}" placeholder="/Cue影音" />
+              <button type="button" class="ghost btn-sm" data-action="folder-browse" data-scope="setup">选择目录</button>
+            </div>
+          </div>
+          <div id="folder-slot">${state.folderBrowser?.scope === "setup" ? renderFolderBrowserHtml() : ""}</div>
+          ${quarkCookieFormHtml("setup")}
+          <div id="qr-slot">${state.qrScope === "setup" ? renderQrBlockHtml() : ""}</div>
+        `
+          : `
+          <div class="step-desc">用夸克 App 扫码，或粘贴网页 Cookie。绑定后可把搜到的影片离线入库，也可以提交夸克分享链接转存。</div>
+          <div class="input-row">
+            <input id="qr-root-input" class="input" type="text" value="${esc(rootValQuark)}" placeholder="默认保存目录：/Cue影音" aria-label="夸克保存目录" />
+            <button type="button" class="primary" data-action="qr-start" data-scope="setup">扫码绑定夸克</button>
+          </div>
+          ${quarkCookieFormHtml("setup")}
+          <div id="qr-slot">${state.qrScope === "setup" ? renderQrBlockHtml() : ""}</div>
+        `
+        : `
           <div class="step-desc">不需要 115 也不需要 NAS。搜片和豆瓣追更都会自动整理好高清磁力链，点一下直接复制或唤起本机下载器。</div>
         `;
 
@@ -3217,17 +3468,20 @@
         <section class="step-block">
           <div class="step-kicker">第 2 步</div>
           <h2 class="step-title">片子找到后放哪里</h2>
-          <p class="step-desc">有 115 网盘走全自动入库；没有网盘就走纯复制磁力模式，界面清爽无多余提示。</p>
-          <div class="segmented" role="tablist" aria-label="保存方式">
+          <p class="step-desc">有 115 或夸克网盘走全自动入库；没有网盘就走纯复制磁力模式，界面清爽无多余提示。</p>
+          <div class="segmented mode-switch" role="tablist" aria-label="保存方式">
             <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="setup-mode" data-mode="115">115 网盘全自动</button>
-            <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="setup-mode" data-mode="magnet">纯复制磁力</button>
+            <button type="button" role="tab" aria-selected="${isQuark}" class="${isQuark ? "active" : ""}" data-action="setup-mode" data-mode="quark">夸克网盘全自动</button>
+            <button type="button" role="tab" aria-selected="${!is115 && !isQuark}" class="${!is115 && !isQuark ? "active" : ""}" data-action="setup-mode" data-mode="magnet">纯复制磁力</button>
           </div>
           <div class="mode-panel">${driveBlock}</div>
         </section>
 
         <div class="setup-footer">
           <button type="button" class="text-link muted" data-action="setup-skip">返回海报舞台 ›</button>
-          <button type="button" class="primary" id="setup-finish-btn" data-action="setup-finish">${is115 ? (drive ? "完成并进入 Cue" : "扫码后点击完成") : "进入 Cue"}</button>
+          <button type="button" class="primary" id="setup-finish-btn" data-action="setup-finish">${
+            is115 ? (drive115 ? "完成并进入 Cue" : "扫码后点击完成") : isQuark ? (driveQuark ? "完成并进入 Cue" : "绑定后点击完成") : "进入 Cue"
+          }</button>
         </div>
         <p class="help" style="margin:14px 4px 0;opacity:0.65;font-size:12px;line-height:1.55;text-align:center;">免责声明：Cue 仅为开源本地媒体库自动化管理工具，不存储或传播任何音视频文件，仅供个人技术学习与管理合法享有版权的内容，请支持正版。</p>
       </div>
@@ -3457,33 +3711,36 @@ volumes:
       return;
     }
     const sub = d.douban;
-    const drive = d.drive;
     const is115 = state.settingsMode === "115";
-    const rootVal = drive?.config?.root || "/Cue影音";
-    const sources = (d.connections || []).filter((c) => c.kind !== "p115" && c.kind !== "cd2");
+    const isQuark = state.settingsMode === "quark";
+    const drive115 = connForDrive(d, "115");
+    const driveQuark = connForDrive(d, "quark");
+    const rootVal115 = drive115?.config?.root || "/Cue影音";
+    const rootValQuark = driveQuark?.config?.root || "/Cue影音";
+    const sources = (d.connections || []).filter((c) => c.kind !== "p115" && c.kind !== "cd2" && c.kind !== "quark");
     const cd2s = (d.connections || []).filter((c) => c.kind === "cd2");
     const baselineCount = (d.watchlist || []).filter(
       (w) => w.status === "baseline" || w.status === "needs_review"
     ).length;
 
     const modeSection = is115
-      ? drive
+      ? drive115
         ? `
           <div class="mode-panel">
             <div class="connected-bar">
               <div class="connected-title">
                 <span class="status-dot ok" aria-hidden="true"></span>
-                <span>已连接 · ${esc(drive.config?.account || drive.name)}</span>
+                <span>已连接 · ${esc(drive115.config?.account || drive115.name)}</span>
               </div>
               <div class="row-actions">
                 <button type="button" class="text-link" data-action="qr-start" data-scope="settings">换号重扫</button>
-                ${drive.kind === "p115" ? `<button type="button" class="text-link danger" data-action="unbind-115">退出 / 解绑 115</button>` : ""}
+                ${drive115.kind === "p115" ? `<button type="button" class="text-link danger" data-action="unbind-115">退出 / 解绑 115</button>` : ""}
               </div>
             </div>
             <div class="stack">
-              <label class="field-label" for="settings-root-input">保存目录（选目录点“选这里”会自动保存）</label>
-              <div class="input-row">
-                <input id="settings-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" />
+              <label class="field-label" for="settings-root-input">保存目录</label>
+              <div class="input-row drive-path-row">
+                <input id="settings-root-input" class="input" type="text" value="${esc(rootVal115)}" placeholder="/Cue影音" />
                 <button type="button" class="ghost btn-sm" data-action="folder-browse" data-scope="settings">浏览目录</button>
                 <button type="button" class="primary btn-sm" data-action="save-folder">保存目录</button>
               </div>
@@ -3496,13 +3753,65 @@ volumes:
           <div class="mode-panel">
             <p class="step-desc">扫码直连 115 网盘，搜片和豆瓣想看自动离线入库，不需要装 CloudDrive2。</p>
             <div class="input-row">
-              <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" aria-label="115 保存目录" />
+              <input id="qr-root-input" class="input" type="text" value="${esc(rootVal115)}" placeholder="/Cue影音" aria-label="115 保存目录" />
               <button type="button" class="primary btn-sm" data-action="qr-start" data-scope="settings">扫码绑定 115</button>
             </div>
             <div id="qr-slot">${state.qrScope === "settings" ? renderQrBlockHtml() : ""}</div>
           </div>
         `
-      : `
+      : isQuark
+        ? driveQuark
+          ? `
+          <div class="mode-panel">
+            <div class="connected-bar">
+              <div class="connected-title">
+                <span class="status-dot ok" aria-hidden="true"></span>
+                <span>已连接 · ${esc(driveQuark.config?.account || driveQuark.name)}</span>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="text-link" data-action="qr-start" data-scope="settings">换号重扫</button>
+                <button type="button" class="text-link danger" data-action="unbind-quark">退出 / 解绑夸克</button>
+              </div>
+            </div>
+            <div class="stack">
+              <label class="field-label" for="settings-root-input">保存目录</label>
+              <div class="input-row drive-path-row">
+                <input id="settings-root-input" class="input" type="text" value="${esc(rootValQuark)}" placeholder="/Cue影音" />
+                <button type="button" class="ghost btn-sm" data-action="folder-browse" data-scope="settings">浏览目录</button>
+                <button type="button" class="primary btn-sm" data-action="save-folder">保存目录</button>
+              </div>
+            </div>
+            <div id="folder-slot">${state.folderBrowser?.scope === "settings" ? renderFolderBrowserHtml() : ""}</div>
+            <div class="quark-naming">
+              <label class="toggle-row">
+                <input id="quark-rename" type="checkbox" aria-describedby="quark-rename-help" ${d.quark_rename ? "checked" : ""} />
+                <span>入库后自动重命名</span>
+              </label>
+              <p class="help" id="quark-rename-help">同步整理文件夹、视频和同名字幕。已有任务可在入库列表预览改名。</p>
+            </div>
+            <details class="quark-option">
+              <summary>转存夸克分享链接</summary>
+              ${quarkShareFormHtml("settings")}
+            </details>
+            <details class="quark-option">
+              <summary>用 Cookie 绑定其他账号</summary>
+              ${quarkCookieFormHtml("settings")}
+            </details>
+            <div id="qr-slot">${state.qrScope === "settings" ? renderQrBlockHtml() : ""}</div>
+          </div>
+        `
+          : `
+          <div class="mode-panel">
+            <p class="step-desc">用夸克 App 扫码，或粘贴网页 Cookie。绑定后搜片和豆瓣想看可自动离线入库，也可以提交夸克分享链接转存。</p>
+            <div class="input-row">
+              <input id="qr-root-input" class="input" type="text" value="${esc(rootValQuark)}" placeholder="/Cue影音" aria-label="夸克保存目录" />
+              <button type="button" class="primary btn-sm" data-action="qr-start" data-scope="settings">扫码绑定夸克</button>
+            </div>
+            ${quarkCookieFormHtml("settings")}
+            <div id="qr-slot">${state.qrScope === "settings" ? renderQrBlockHtml() : ""}</div>
+          </div>
+        `
+        : `
           <div class="mode-panel">
             <p class="step-desc">纯复制磁力模式：不依赖 115 和 NAS，搜片和豆瓣监测都只提取高清磁力链，一键复制或唤起本机下载器。</p>
             ${
@@ -3595,9 +3904,10 @@ volumes:
           <div class="setting-head">
             <h3 class="setting-title">2. 影片去向</h3>
           </div>
-          <div class="segmented" role="tablist" aria-label="影片去向">
+          <div class="segmented mode-switch" role="tablist" aria-label="影片去向">
             <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="settings-mode" data-mode="115">115 网盘全自动</button>
-            <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
+            <button type="button" role="tab" aria-selected="${isQuark}" class="${isQuark ? "active" : ""}" data-action="settings-mode" data-mode="quark">夸克网盘全自动</button>
+            <button type="button" role="tab" aria-selected="${!is115 && !isQuark}" class="${!is115 && !isQuark ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
           </div>
           ${modeSection}
         </section>
@@ -3756,7 +4066,13 @@ volumes:
                 <input id="imp-title" class="input" type="text" placeholder="片名，例如 沙丘 2 2024" required />
                 <input id="imp-magnet" class="input" type="text" placeholder="magnet:?xt=urn:btih:..." required />
                 <div class="btn-row">
-                  <button type="submit" class="ghost btn-sm">${d.mode === "115" && d.has_115 ? "存到 115" : "保存到本地列表"}</button>
+                  <button type="submit" class="ghost btn-sm">${
+                    d.mode === "115" && d.has_115
+                      ? "存到 115"
+                      : d.mode === "quark" && d.has_quark
+                        ? "存到夸克"
+                        : "保存到本地列表"
+                  }</button>
                 </div>
               </form>
             </div>
@@ -3840,7 +4156,7 @@ volumes:
       state.cachedDiagText = "";
     }
     if (!silent) {
-      state.setupMode = data.has_115 ? "115" : data.mode || "magnet";
+      state.setupMode = defaultDriveSetupMode(data);
       // 开箱第 0 秒直达满血 3D Cover Flow 海报舞台，仅当非演示模式且 URL 显式带 #setup 才进向导页
       const wantSetup = !data.demo_mode && window.location.hash === "#setup";
       state.view = wantSetup ? "setup" : "home";
@@ -4020,6 +4336,7 @@ volumes:
       version: d.version || "",
       mode: d.mode || "",
       has_115: Boolean(d.has_115),
+      has_quark: Boolean(d.has_quark),
       subscriptions: d.douban ? 1 : 0,
       watchlist_count: (d.watchlist || []).length,
       tasks_count: (d.tasks || []).length,
@@ -4049,6 +4366,72 @@ volumes:
     refreshDiagnosticsSnapshot();
   }
 
+  async function bindQuarkCookie(scope) {
+    const input = scope === "setup" ? $("#setup-quark-cookie-input") : $("#settings-quark-cookie-input");
+    const cookie = (input?.value || "").trim();
+    if (!cookie) {
+      showToast("请先粘贴夸克网页 Cookie");
+      input?.focus();
+      return;
+    }
+    const rootInput = $("#qr-root-input") || $("#settings-root-input") || $("#setup-root-input");
+    const rootVal =
+      (rootInput && rootInput.value.trim()) || connForDrive(state.data, "quark")?.config?.root || "/Cue影音";
+    try {
+      const res = await api("/api/quark/cookie", { method: "POST", body: { cookie, root: rootVal } });
+      if (input) input.value = "";
+      stopQrPoll();
+      state.qr = null;
+      await loadState({ silent: true });
+      state.settingsMode = state.data?.mode || "quark";
+      if (scope === "setup") state.setupMode = "quark";
+      refreshLiveSurfaces();
+      showToast(`已绑定夸克（${res.account || "我的夸克"}）`);
+      if (scope === "settings") {
+        if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ preserveDrafts: true });
+      } else if (state.view === "setup") {
+        renderSetupView({ animate: false, preserveDrafts: true });
+      }
+    } catch (err) {
+      if (input) input.value = "";
+      showToast(sanitizeUserErrorMessage(err, "夸克 Cookie 绑定失败"));
+    }
+  }
+
+  async function submitQuarkShare(form) {
+    const url = (form.querySelector("[data-share-url]")?.value || "").trim();
+    const title = (form.querySelector("[data-share-title]")?.value || "").trim();
+    const passcode = (form.querySelector("[data-share-passcode]")?.value || "").trim();
+    if (!url) {
+      showToast("请粘贴夸克分享链接");
+      form.querySelector("[data-share-url]")?.focus();
+      return;
+    }
+    const submitBtn = form.querySelector('[type="submit"]');
+    if (submitBtn?.disabled) return;
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const body = { url };
+      if (title) body.title = title;
+      if (passcode) body.passcode = passcode;
+      await api("/api/quark/share", { method: "POST", body });
+      form.reset();
+      await loadState({ silent: true });
+      refreshLiveSurfaces();
+      showToast("已提交夸克分享转存");
+      if (state.drawerMode === "sheet") {
+        drawerContent.innerHTML = renderSheetDrawerHtml(false);
+      } else if (state.drawerMode === "search") {
+        drawerContent.innerHTML = renderSearchDrawerHtml(false);
+      }
+      if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ preserveDrafts: true });
+    } catch (err) {
+      showToast(sanitizeUserErrorMessage(err, "夸克分享提交失败"));
+    } finally {
+      if (submitBtn?.isConnected) submitBtn.disabled = false;
+    }
+  }
+
   async function finishSetup() {
     const finishBtn = $("#setup-finish-btn");
     const origText = finishBtn ? finishBtn.textContent : "";
@@ -4075,7 +4458,8 @@ volumes:
         return;
       }
       const rootInput = ($("#setup-root-input")?.value || "").trim();
-      if (rootInput && rootInput !== state.data?.drive?.config?.root) {
+      const currentRoot = connForDrive(state.data, "115")?.config?.root;
+      if (rootInput && rootInput !== currentRoot) {
         try {
           await api("/api/115/folder", { method: "POST", body: { root: rootInput, create: true } });
         } catch (err) {
@@ -4085,6 +4469,24 @@ volumes:
         }
       }
       await api("/api/cue/mode", { method: "POST", body: { mode: "115", setup_done: true } });
+    } else if (state.setupMode === "quark") {
+      if (!state.data?.has_quark) {
+        showToast("请先扫码或粘贴 Cookie 绑定夸克，或切到“纯复制磁力”模式");
+        if (finishBtn) finishBtn.textContent = origText;
+        return;
+      }
+      const rootInput = ($("#setup-root-input")?.value || "").trim();
+      const currentRoot = connForDrive(state.data, "quark")?.config?.root;
+      if (rootInput && rootInput !== currentRoot) {
+        try {
+          await api("/api/quark/folder", { method: "POST", body: { root: rootInput, create: true } });
+        } catch (err) {
+          showToast(sanitizeUserErrorMessage(err, "目录保存失败"));
+          if (finishBtn) finishBtn.textContent = origText;
+          return;
+        }
+      }
+      await api("/api/cue/mode", { method: "POST", body: { mode: "quark", setup_done: true } });
     } else {
       await api("/api/cue/mode", { method: "POST", body: { mode: "magnet", setup_done: true } });
     }
@@ -4282,10 +4684,67 @@ volumes:
           refreshLiveSurfaces();
           if (dialogEl.open) renderSettingsDialog();
           else if (state.view === "setup") renderSetupView({ animate: false });
-          showToast("已解绑 115 网盘，自动切回纯复制磁力模式");
+          const nextMode = state.data?.mode;
+          showToast(
+            nextMode === "quark"
+              ? "已解绑 115 网盘，已切换为夸克自动入库"
+              : nextMode === "115"
+                ? "已解绑 115 网盘"
+                : "已解绑 115 网盘，自动切回纯复制磁力模式"
+          );
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
+      } else if (action === "unbind-quark") {
+        btn.disabled = true;
+        try {
+          await api("/api/cue/quark", { method: "DELETE" });
+          stopQrPoll();
+          state.qr = null;
+          state.folderBrowser = null;
+          await loadState({ silent: true });
+          state.settingsMode = state.data?.mode || "magnet";
+          refreshLiveSurfaces();
+          if (dialogEl.open) renderSettingsDialog();
+          else if (state.view === "setup") renderSetupView({ animate: false });
+          const nextMode = state.data?.mode;
+          showToast(
+            nextMode === "115"
+              ? "已解绑夸克网盘，已切换为 115 自动入库"
+              : nextMode === "quark"
+                ? "已解绑夸克网盘"
+                : "已解绑夸克网盘，自动切回纯复制磁力模式"
+          );
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
+      } else if (action === "check-cloud") {
+        btn.disabled = true;
+        btn.textContent = "核对中…";
+        try {
+          const result = await api("/api/quark/check/" + encodeURIComponent(btn.dataset.tid), {method:"POST", body:{}});
+          await loadState({silent:true});
+          refreshLiveSurfaces();
+          showToast(result.message);
+        } finally { btn.disabled = false; btn.textContent = "核对网盘"; }
+      } else if (action === "rename-task") {
+        btn.disabled = true;
+        btn.textContent = "读取中…";
+        try {
+          const url = "/api/quark/rename/" + encodeURIComponent(btn.dataset.tid);
+          const {changes} = await api(url, {method:"POST", body:{}});
+          if (!changes.length) return showToast("无需改名，或信息不足、存在同名文件");
+          const root = state.data.tasks.find(t => t.id === btn.dataset.tid)?.folder;
+          const pairs = changes.map(([a,b]) => a === root
+            ? "文件夹：" + a.split("/").pop() + " → " + b.split("/").slice(-2).join("/")
+            : a.slice(root.length + 1) + " → " + b.slice(root.length + 1));
+          if (!window.confirm("将整理夸克网盘中的 " + pairs.length + " 项，含移动或改名。确认执行？\n\n" + pairs.join("\n"))) return;
+          btn.textContent = "改名中…";
+          const result = await api(url, {method:"POST", body:{changes}});
+          await loadState({silent:true});
+          refreshLiveSurfaces();
+          showToast(result.message);
+        } finally { btn.disabled = false; btn.textContent = "预览改名"; }
       } else if (action === "folder-browse") {
         await openFolderBrowser(btn.dataset.scope || "settings", "/");
       } else if (action === "folder-enter") {
@@ -4294,10 +4753,12 @@ volumes:
         if (btn.disabled) return;
         const picked = btn.dataset.path || "/Cue影音";
         const scope = state.folderBrowser?.scope || "settings";
+        const kind = state.folderBrowser?.kind || folderKindForScope(scope);
+        const bound = kind === "quark" ? Boolean(state.data?.has_quark) : Boolean(state.data?.has_115);
         btn.disabled = true;
         try {
-          if (state.data?.has_115) {
-            await api("/api/115/folder", { method: "POST", body: { root: picked, create: false } });
+          if (bound) {
+            await api(`${folderApiBase(kind)}/folder`, { method: "POST", body: { root: picked, create: false } });
             await loadState({ silent: true });
           }
           const inp = scope === "setup" ? $("#setup-root-input") : $("#settings-root-input");
@@ -4305,7 +4766,7 @@ volumes:
           state.folderReqSeq += 1;
           state.folderBrowser = null;
           refreshFolderSlot();
-          if (state.data?.has_115) {
+          if (bound) {
             refreshLiveSurfaces();
             if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ preserveDrafts: true });
             showToast(`已切换保存目录至 ${picked}`);
@@ -4324,7 +4785,8 @@ volumes:
         if (!root || btn.disabled) return;
         btn.disabled = true;
         try {
-          await api("/api/115/folder", { method: "POST", body: { root, create: true } });
+          const kind = state.settingsMode === "quark" ? "quark" : "115";
+          await api(`${folderApiBase(kind)}/folder`, { method: "POST", body: { root, create: true } });
           await loadState({ silent: true });
           refreshLiveSurfaces();
           showToast(`已切换保存目录至 ${root}`);
@@ -4346,6 +4808,11 @@ volumes:
             await loadState({ silent: true });
             refreshLiveSurfaces();
             showToast("已切换为 115 自动入库模式");
+          } else if (state.settingsMode === "quark" && state.data?.has_quark && state.data?.mode !== "quark") {
+            await api("/api/cue/mode", { method: "POST", body: { mode: "quark", setup_done: true } });
+            await loadState({ silent: true });
+            refreshLiveSurfaces();
+            showToast("已切换为夸克自动入库模式");
           } else if (state.settingsMode === "magnet" && state.data?.mode !== "magnet") {
             await api("/api/cue/mode", { method: "POST", body: { mode: "magnet", setup_done: true } });
             await loadState({ silent: true });
@@ -4392,13 +4859,13 @@ volumes:
         if (hadDrawer && state.overlayDepth > 1) popOverlayHistoryTo(1);
         closeDrawer({ keepHistory: hadDrawer });
         openSettingsDialog({ openAdvanced: true });
-      } else if (action === "open-115-bind") {
+      } else if (action === "open-115-bind" || action === "open-drive-bind") {
         const hadDrawer = Boolean(state.drawerMode);
         if (hadDrawer && state.overlayDepth > 1) popOverlayHistoryTo(1);
         closeDrawer({ keepHistory: hadDrawer });
         openSettingsDialog();
         if (!state.data?.demo_mode) {
-          state.settingsMode = "115";
+          state.settingsMode = btn.dataset.mode === "quark" ? "quark" : "115";
           renderSettingsDialog();
         }
       } else if (action === "reopen-setup") {
@@ -4411,7 +4878,7 @@ volumes:
         setTimeout(() => {
           contentEl.classList.remove("view-fading");
           state.view = "setup";
-          state.setupMode = state.data?.has_115 ? "115" : state.data?.mode || "115";
+          state.setupMode = defaultDriveSetupMode(state.data) || "115";
           renderSetupView({ animate: true });
         }, 200);
       } else if (action === "copy-lan-url") {
@@ -4531,8 +4998,9 @@ volumes:
           drawerContent.innerHTML = renderSearchDrawerHtml(true);
           prewarmVisibleSearchMagnets(state.searchSeq);
         }
-      } else if (action === "save-115") {
+      } else if (action === "save-115" || action === "save-drive") {
         const rid = btn.dataset.rid;
+        const driveName = driveUiName(state.data?.mode);
         btn.disabled = true;
         const oldText = btn.textContent;
         btn.textContent = "提交中…";
@@ -4543,22 +5011,21 @@ volumes:
             const hit = (state.searchResults?.items || []).find((x) => x.id === rid);
             if (hit && task.info_hash) hit.info_hash = task.info_hash;
           }
-          // 局部原地立即变更为“正在存 115”，零滚动跳动
           if (btn.isConnected) {
             const badgeEl = document.createElement("span");
             badgeEl.className = "badge blue num";
-            badgeEl.textContent = "正在存 115";
+            badgeEl.textContent = `正在存 ${driveName}`;
             btn.replaceWith(badgeEl);
           }
           await loadState({ silent: true });
           refreshLiveSurfaces();
-          showToast("已提交到 115 离线下载");
+          showToast(`已提交到 ${driveName} 离线下载`);
         } catch (err) {
           if (btn.isConnected) {
             btn.disabled = false;
             btn.textContent = oldText;
           }
-          showToast(sanitizeUserErrorMessage(err, "提交 115 失败"));
+          showToast(sanitizeUserErrorMessage(err, `提交 ${driveName} 失败`));
         }
       } else if (action === "copy-magnet") {
         const rid = btn.dataset.rid;
@@ -4768,7 +5235,7 @@ volumes:
           await api(`/api/tasks/${encodeURIComponent(btn.dataset.tid)}`, { method: "DELETE" });
           await loadState({ silent: true });
           refreshLiveSurfaces();
-          showToast("已移除任务记录");
+          showToast("已移除任务记录，网盘文件保留，可重新入库");
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
@@ -5012,6 +5479,11 @@ volumes:
           await loadState({ silent: true });
           refreshLiveSurfaces();
           showToast("已提交到 115 离线下载");
+        } else if (state.data?.mode === "quark" && state.data?.has_quark) {
+          await api("/api/tasks", { method: "POST", body: { resource_id: item.id } });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          showToast("已提交到夸克离线下载");
         } else {
           showToast("已保存到本地索引，搜片时可直接找到");
         }
@@ -5021,6 +5493,12 @@ volumes:
       } finally {
         if (submitBtn?.isConnected) submitBtn.disabled = false;
       }
+    } else if (form.id === "quark-cookie-form") {
+      e.preventDefault();
+      await bindQuarkCookie(form.dataset.scope || (state.view === "setup" ? "setup" : "settings"));
+    } else if (form.id && form.id.endsWith("-quark-share-form")) {
+      e.preventDefault();
+      await submitQuarkShare(form);
     } else if (form.id === "add-cd2-form") {
       e.preventDefault();
       const submitBtn = form.querySelector('[type="submit"]');
@@ -5049,7 +5527,22 @@ volumes:
   });
 
   document.addEventListener("change", async (e) => {
+    if (e.target.id === "quark-rename") {
+      const input = e.target;
+      input.disabled = true;
+      try {
+        const result = await api("/api/quark/naming", {method:"POST", body:{enabled:input.checked}});
+        state.data.quark_rename = result.enabled;
+        input.checked = result.enabled;
+        showToast(result.enabled ? "已开启自动重命名" : "已关闭自动重命名");
+      } catch (err) {
+        input.checked = Boolean(state.data.quark_rename);
+        showToast(err.message || "保存失败，请重试");
+      } finally { input.disabled = false; }
+      return;
+    }
     if (e.target.id === "qr-channel-select") {
+      if ((state.qr?.kind || state.qrKind) === "quark") return;
       const nextChannel = e.target.value || "alipaymini";
       await startQrLogin(state.qrScope || "settings", nextChannel);
       return;
@@ -5200,7 +5693,7 @@ volumes:
       if (state.drawerMode) closeDrawer();
       state.view = nextView;
       if (nextView === "setup") {
-        state.setupMode = d.has_115 ? "115" : d.mode || "magnet";
+        state.setupMode = defaultDriveSetupMode(d);
         renderSetupView({ animate: true });
       } else {
         renderHomeView({ animate: true, choreo: "intro" });

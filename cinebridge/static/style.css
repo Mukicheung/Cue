@@ -974,6 +974,21 @@ input[type="search"]::-webkit-search-results-decoration {
   padding: 4px 11px;
 }
 
+.segmented.mode-switch {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.segmented.mode-switch button {
+  flex: 1 1 auto;
+}
+
+.quark-bind-form,
+.quark-share-form {
+  margin-top: 12px;
+}
+
 .icon-close {
   width: 28px;
   height: 28px;
@@ -1520,11 +1535,40 @@ dialog::backdrop {
 
 /* ---------- 高级折叠抽屉与两步引导 ---------- */
 
+.quark-naming {
+  padding: 14px 0 16px;
+}
+
+.quark-naming .toggle-row {
+  margin-top: 0;
+}
+
+.quark-naming .help {
+  margin: 4px 0 0 28px;
+  line-height: 1.5;
+}
+
+.quark-option {
+  border-top: 1px solid var(--divider);
+}
+
+.quark-option:last-of-type:not([open]) > summary {
+  padding-bottom: 0;
+}
+
+.quark-option > form {
+  margin: 0 0 14px;
+}
+
+.quark-option > form > .field-label {
+  display: none;
+}
+
 .advanced-drawer {
   margin-top: 10px;
 }
 
-.advanced-drawer > summary {
+:is(.advanced-drawer, .quark-option) > summary {
   list-style: none;
   cursor: pointer;
   padding: 12px 0;
@@ -1536,17 +1580,17 @@ dialog::backdrop {
   justify-content: space-between;
 }
 
-.advanced-drawer > summary::-webkit-details-marker {
+:is(.advanced-drawer, .quark-option) > summary::-webkit-details-marker {
   display: none;
 }
 
-.advanced-drawer > summary::after {
+:is(.advanced-drawer, .quark-option) > summary::after {
   content: "展开 ›";
   color: #6eb6ff;
   font-weight: 400;
 }
 
-.advanced-drawer[open] > summary::after {
+:is(.advanced-drawer, .quark-option)[open] > summary::after {
   content: "收起";
 }
 
@@ -2179,5 +2223,17 @@ dialog > #toast {
   }
   dialog > #toast {
     inset: auto auto 12px 50%;
+  }
+}
+
+@media (max-width: 600px) {
+  .input-row.drive-path-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .drive-path-row .input {
+    grid-column: 1 / -1;
+    width: 100%;
   }
 }
