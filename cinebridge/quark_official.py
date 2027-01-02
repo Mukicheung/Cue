@@ -20,7 +20,8 @@ import threading
 import time
 from pathlib import Path
 
-URL_IN_TEXT_RE = re.compile(r"https://pan\.quark\.cn/[^\s]+")
+URL_ONLY_RE = re.compile(r"https?://[^\s]+")
+PROMO_SPLIT_RE = re.compile(r"(?:绑定夸克网盘|对话文件随时归档|授权登录成功我能做这些事)")
 
 
 def _cli_dir() -> Path:
@@ -42,6 +43,40 @@ def _node_bin() -> str:
         if os.path.isfile(p) and os.access(p, os.X_OK):
             return p
     return shutil.which("node") or "node"
+
+
+def _clean_short_msg(raw: str, fallback: str = "") -> str:
+    """Strip raw URLs and long promo copy from CLI messages; keep a concise user-readable sentence."""
+    t = URL_ONLY_RE.sub("", str(raw or ""))
+    t = t.replace("[前往授权]", "").replace("🔗", " ").replace("**", "")
+    t = PROMO_SPLIT_RE.split(t)[0]
+    t = re.sub(r"[ \t]+", " ", t).strip(" \n\r；;，,")
+    if not t:
+        t = fallback
+    if len(t) > 80:
+        t = t[:80].rstrip() + "…"
+    return t
+
+
+def _url_from_text(raw: str) -> str:
+    m = URL_ONLY_RE.search(str(raw or ""))
+    return m.group(0) if m else ""
+
+
+def _ensure_clock_hook() -> str:
+    """Node preload hook extending the CLI's 60s poll window ~4x without modifying official files."""
+    wrapper_dir = _cli_dir() / "ext-bin"
+    wrapper_dir.mkdir(parents=True, exist_ok=True)
+    hook = wrapper_dir / "slow_clock.cjs"
+    content = """(() => {
+  const realNow = Date.now.bind(Date);
+  const origin = realNow();
+  Date.now = () => Math.floor(origin + (realNow() - origin) * 0.25);
+})();
+"""
+    if not hook.is_file() or hook.read_text() != content:
+        hook.write_text(content)
+    return str(hook)
 
 
 def cli_available() -> bool:
@@ -196,6 +231,7 @@ def is_authorized() -> bool:
 
 _login_lock = threading.Lock()
 _login_proc: subprocess.Popen | None = None
+_cancel_requested = False
 _login_state: dict = {"status": "idle", "url": "", "msg": "", "nickname": "", "started_at": 0.0}
 
 
@@ -235,7 +271,7 @@ def _kill_proc(proc: subprocess.Popen) -> None:
 
 
 def start_login() -> dict:
-    global _login_proc, _login_state
+    global _login_proc, _login_state, _cancel_requested
     if not cli_available():
         raise ValueError("夸克官方 CLI 未安装（请先安装官方 CLI 或配置 CUE_QUARK_CLI_DIR）")
     _ensure_open_wrapper()
@@ -258,8 +294,10 @@ def start_login() -> dict:
     except Exception:
         pass
 
+    hook = _ensure_clock_hook()
+    _cancel_requested = False
     proc = subprocess.Popen(
-        [_node_bin(), str(_cli_script()), "login"],
+        [_node_bin(), "--require", hook, str(_cli_script()), "login"],
         cwd=str(_cli_dir()),
         env=_env(True),
         stdout=subprocess.PIPE,
@@ -271,7 +309,7 @@ def start_login() -> dict:
         _login_state = {
             "status": "pending",
             "url": "",
-            "msg": "正在等待你在夸克官方页面确认授权…",
+            "msg": "请在刚打开的夸克官方页面点「允许」（约 4 分钟内有效）",
             "nickname": "",
             "started_at": time.time(),
         }
@@ -284,7 +322,7 @@ def start_login() -> dict:
 
 def _watch_login(proc: subprocess.Popen) -> None:
     start = time.time()
-    while time.time() - start < 180:
+    while time.time() - start < 300:
         if proc.poll() is not None:
             break
         u = _read_url_log()
@@ -297,7 +335,7 @@ def _watch_login(proc: subprocess.Popen) -> None:
         _kill_proc(proc)
         with _login_lock:
             if _login_proc is proc:
-                _login_state.update({"status": "error", "msg": "授权等待超时，请重新点击连接或粘贴授权码"})
+                _login_state.update({"status": "error", "msg": "授权等待超时，请点「重新生成授权链接」再试一次"})
         return
 
     try:
@@ -306,37 +344,38 @@ def _watch_login(proc: subprocess.Popen) -> None:
         out, err = "", ""
     obj = _parse_ndjson(out)
     code = obj.get("code") if obj else None
-    msg = (obj.get("msg") if obj else "") or (err or "").strip()[:200]
-    u = _read_url_log()
-    if not u:
-        m = URL_IN_TEXT_RE.search(msg or "")
-        u = m.group(0) if m else ""
+    raw_msg = (obj.get("msg") if obj else "") or (err or "").strip()
+    u = _read_url_log() or _url_from_text(raw_msg)
+
+    # Always trust the actual local credential check over CLI exit codes.
+    real_st = get_status(force=True)
+    canceled_by_user = _cancel_requested
 
     with _login_lock:
         if _login_proc is not proc:
             return
-        if code == 0 or code == -118:
-            nick = _extract_nickname(obj or {})
-            _login_state.update({"status": "success", "url": u, "msg": msg or "授权登录成功", "nickname": nick})
-        elif code == -114:
-            _login_state.update({"status": "canceled", "url": u, "msg": "已取消本次授权"})
+        if real_st.get("authorized") or code in (0, -118):
+            nick = real_st.get("nickname") or _extract_nickname(obj or {})
+            msg = f"已授权连接{f'（{nick}）' if nick else ''}，现在可以一键转存了"
+            _login_state.update({"status": "success", "url": "", "msg": msg, "nickname": nick})
+        elif canceled_by_user or code == -114:
+            _login_state.update({"status": "canceled", "url": "", "msg": "已取消本次授权", "nickname": ""})
         else:
-            _login_state.update({
-                "status": "error",
-                "url": u,
-                "msg": msg or "授权未完成：可复制授权链接在浏览器打开后，使用「粘贴授权码」兜底",
-            })
+            short = _clean_short_msg(raw_msg, "")
+            if "还没完成授权" in short or not short or "取消" in short:
+                short = "还没拿到本机登录凭证（刚才那次授权会话已结束）。请点「重新生成授权链接」重试"
+            _login_state.update({"status": "error", "url": "", "msg": short, "nickname": ""})
 
-    if code in (0, -118):
-        with _status_lock:
-            _status_cache["ts"] = 0.0
+    with _status_lock:
+        _status_cache["ts"] = 0.0
 
 
 def cancel_login() -> dict:
-    global _login_proc
+    global _login_proc, _cancel_requested
     with _login_lock:
         proc = _login_proc
     if proc and proc.poll() is None:
+        _cancel_requested = True
         _kill_proc(proc)
     with _login_lock:
         if _login_state["status"] == "pending":

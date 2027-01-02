@@ -97,7 +97,9 @@
     if (t.popover && typeof t.showPopover === "function") {
       try { t.showPopover(); } catch {}
     }
-    t.textContent = String(msg || "");
+    let clean = String(msg || "").replace(/https?:\/\/[^\s]+/g, "").replace(/\s+/g, " ").trim();
+    if (clean.length > 90) clean = clean.slice(0, 90).trimEnd() + "…";
+    t.textContent = clean;
     t.style.opacity = "1";
     t.hidden = false;
     if (toastTimer) clearTimeout(toastTimer);
@@ -473,7 +475,10 @@
     if (st.status === "success") {
       return `<div class="help" style="margin-top:8px;">✓ ${esc(st.msg || "授权成功")}</div>`;
     }
-    return `<div class="help" style="margin-top:8px;">${esc(st.msg || "")}${st.url ? `<div class="btn-row" style="margin-top:6px;"><button type="button" class="ghost btn-sm" data-ext-action="q-oauth-open">重新打开授权页</button></div>` : ""}</div>`;
+    if (st.status === "error") {
+      return `<div class="help" style="margin-top:8px;"><div>${esc(st.msg || "")}</div><div class="btn-row" style="margin-top:6px;"><button type="button" class="ghost btn-sm" data-ext-action="q-oauth-start">重新生成授权链接</button></div></div>`;
+    }
+    return `<div class="help" style="margin-top:8px;">${esc(st.msg || "")}</div>`;
   }
 
   let oauthTimer = null;
