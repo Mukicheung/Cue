@@ -450,6 +450,34 @@ class Import(Model):
     year: int | None = Field(default=None, ge=1880, le=2200)
 
 
+# ---- Optional local extensions: isolated models ----
+class ExtBatchImportBody(Model):
+    text: str = Field(default="", max_length=1024 * 1024)
+    title: str = Field(default="", max_length=200)
+
+
+class ExtConfigBody(Model):
+    batch_import_enabled: bool | None = None
+    quark_enabled: bool | None = None
+    cookie: str = Field(default="", max_length=16384)
+    save_root: str = Field(default="", max_length=200)
+    clear_cookie: bool = False
+    auto_save: bool | None = None
+    bg_match: bool | None = None
+    pansou_url: str = Field(default="", max_length=300)
+
+
+class ExtQuarkSaveBody(Model):
+    url: str = Field(min_length=1, max_length=2048)
+    password: str = Field(default="", max_length=64)
+    folder_path: str = Field(default="", max_length=200)
+    wid: str = Field(default="", max_length=64)
+
+
+class ExtOAuthCodeBody(Model):
+    code: str = Field(min_length=1, max_length=512)
+
+
 class Task(Model):
     resource_id: str
     downloader_id: str = ""
@@ -555,15 +583,37 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app):
         thread = None
+        ext_qthread = None
         lockfile = None
         if worker:
             lockfile = acquire_instance_lock(store.directory / "worker.lock")
             thread = threading.Thread(target=engine.run, daemon=True, name="cinebridge-worker")
             thread.start()
+            # Optional local extension: independent Quark watch-match worker (respects master toggle).
+            from .quark_pan import run_quark_worker
+
+            def _ext_bg_cookie() -> str:
+                enc = store.get_setting("quark_cookie_enc", "")
+                if not enc:
+                    return ""
+                try:
+                    return store.cipher.decrypt(enc.encode()).decode()
+                except Exception:
+                    return ""
+
+            ext_qthread = threading.Thread(
+                target=run_quark_worker,
+                args=(store, _ext_bg_cookie, engine.stop_event),
+                daemon=True,
+                name="cue-ext-quark-worker",
+            )
+            ext_qthread.start()
         yield
         engine.stop()
         if thread:
             thread.join(timeout=3)
+        if ext_qthread:
+            ext_qthread.join(timeout=2)
         if lockfile:
             lockfile.close()
 
@@ -1153,6 +1203,254 @@ def create_app(
         if body.year:
             item["year"] = body.year
         return store.cache_resource(item, "import")
+
+    # ---- Optional local extensions: isolated routes guarded by per-feature master toggles ----
+    def _ext_quark_cookie() -> str:
+        enc = store.get_setting("quark_cookie_enc", "")
+        if not enc:
+            return ""
+        try:
+            return store.cipher.decrypt(enc.encode()).decode()
+        except Exception:
+            return ""
+
+    def _ext_cfg_payload() -> dict:
+        from . import quark_official
+
+        return {
+            "batch_import_enabled": store.get_setting("ext_batch_import_enabled", "1") != "0",
+            "quark_enabled": store.get_setting("ext_quark_enabled", "1") != "0",
+            "quark": {
+                "has_cookie": bool(_ext_quark_cookie()),
+                "save_root": store.get_setting("quark_save_root", "") or "/Cue影音",
+                "auto_save": store.get_setting("quark_auto_save", "0") == "1",
+                "bg_match": store.get_setting("quark_bg_match", "1") == "1",
+                "pansou_url": store.get_setting("quark_pansou_url", ""),
+                "official": quark_official.get_status(),
+            },
+        }
+
+    def _require_ext(flag_setting: str, label: str):
+        if store.get_setting(flag_setting, "1") == "0":
+            raise ValueError(f"{label}已在设置中关闭")
+
+    @app.get("/api/ext/config")
+    def ext_config_get():
+        return _ext_cfg_payload()
+
+    @app.post("/api/ext/config")
+    def ext_config_post(body: ExtConfigBody):
+        from .quark_pan import normalize_folder_path, verify_cookie
+
+        if body.batch_import_enabled is not None:
+            store.set_setting("ext_batch_import_enabled", "1" if body.batch_import_enabled else "0")
+        if body.quark_enabled is not None:
+            store.set_setting("ext_quark_enabled", "1" if body.quark_enabled else "0")
+        if body.pansou_url.strip():
+            pu = body.pansou_url.strip().rstrip("/")
+            if not (pu.startswith("http://") or pu.startswith("https://")):
+                raise ValueError("PanSou 地址须为 HTTP(S) URL")
+            store.set_setting("quark_pansou_url", pu)
+
+        if body.clear_cookie:
+            store.set_setting("quark_cookie_enc", "")
+        elif body.cookie.strip():
+            c_clean = body.cookie.strip()
+            verify_cookie(c_clean)
+            store.set_setting("quark_cookie_enc", store.cipher.encrypt(c_clean.encode()).decode())
+        if body.save_root.strip():
+            store.set_setting("quark_save_root", normalize_folder_path(body.save_root))
+        if body.auto_save is not None:
+            store.set_setting("quark_auto_save", "1" if body.auto_save else "0")
+        if body.bg_match is not None:
+            store.set_setting("quark_bg_match", "1" if body.bg_match else "0")
+        return _ext_cfg_payload()
+
+    @app.post("/api/import/batch")
+    def ext_import_batch(body: ExtBatchImportBody):
+        _guard_demo()
+        _require_ext("ext_batch_import_enabled", "批量导入功能")
+        from .batch_import import extract_candidates
+
+        candidates = extract_candidates(body.text, max_items=500)
+        if not candidates:
+            raise ValueError("没有识别到有效的磁力链接（需包含 xt=urn:btih:...）")
+        batch_title = body.title.strip()
+        results = []
+        ok_count = 0
+        for raw_title, mag in candidates:
+            title = (batch_title or raw_title or "").strip()[:200] or "未命名磁力"
+            try:
+                magnet, _ = normalize_magnet(mag)
+                item = dict(
+                    parse_release(title),
+                    raw_title=title,
+                    magnet=magnet,
+                    size=0,
+                    format="magnet",
+                )
+                saved = store.cache_resource(item, "import")
+                ok_count += 1
+                results.append(
+                    {
+                        "title": title,
+                        "parsed_title": saved.get("title", title) if isinstance(saved, dict) else title,
+                        "ok": True,
+                        "message": "",
+                    }
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "title": title,
+                        "parsed_title": title,
+                        "ok": False,
+                        "message": str(exc)[:200] if is_safe_user_error(exc) else "磁力格式无效或无法保存",
+                    }
+                )
+        return {
+            "ok": ok_count > 0,
+            "total": len(candidates),
+            "success": ok_count,
+            "failed": len(candidates) - ok_count,
+            "results": results,
+        }
+
+    @app.get("/api/quark/search")
+    def ext_quark_search(q: str = ""):
+        _require_ext("ext_quark_enabled", "夸克扩展功能")
+        from . import quark_official
+        from .quark_pan import record_search_match_for_watchlist, search_shares
+
+        query = q.strip()
+        if not 1 <= len(query) <= 100:
+            raise ValueError("请输入 1 至 100 字的关键词")
+        save_root = store.get_setting("quark_save_root", "") or "/Cue影音"
+        linked = bool(_ext_quark_cookie()) or quark_official.is_authorized()
+        try:
+            data = search_shares(query, pansou_url=store.get_setting("quark_pansou_url", ""))
+            if data.get("items"):
+                try:
+                    record_search_match_for_watchlist(store, query, data["items"])
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "items": data["items"],
+                "magnets": data["magnets"],
+                "has_cookie": linked,
+                "save_root": save_root,
+                "error": "",
+            }
+        except Exception as exc:
+            msg = str(exc)[:200] if is_safe_user_error(exc) else "夸克聚合搜索暂不可用，请稍后重试"
+            return {
+                "ok": False,
+                "items": [],
+                "magnets": [],
+                "has_cookie": False,
+                "save_root": save_root,
+                "error": msg,
+            }
+
+    @app.post("/api/quark/save")
+    def ext_quark_save_post(body: ExtQuarkSaveBody):
+        _require_ext("ext_quark_enabled", "夸克扩展功能")
+        from .quark_pan import mark_watch_saved, normalize_folder_path, save_share
+
+        root = (
+            normalize_folder_path(body.folder_path)
+            if body.folder_path.strip()
+            else (store.get_setting("quark_save_root", "") or "/Cue影音")
+        )
+        result = save_share(body.url, body.password, root, _ext_quark_cookie())
+        if body.wid and result.get("ok"):
+            mark_watch_saved(store, body.wid, body.url, body.password, "", result.get("message", ""))
+        return result
+
+    @app.get("/api/quark/watch-matches")
+    def ext_quark_watch_matches():
+        """Read-only view combining native watchlist titles and isolated match records."""
+        _require_ext("ext_quark_enabled", "夸克扩展功能")
+        from . import quark_official
+        from .quark_pan import get_matches_map
+
+        subs = {s["id"]: s for s in store.subscriptions()}
+        mp = get_matches_map(store)
+        rows = []
+        for w in store.watchlist():
+            sub = subs.get(w.get("subscription_id")) or {}
+            m = mp.get(w.get("id")) or {}
+            rows.append(
+                {
+                    "wid": w.get("id"),
+                    "title": w.get("title"),
+                    "year": w.get("year"),
+                    "status": w.get("status"),
+                    "sub_enabled": bool(sub.get("enabled")),
+                    "url": m.get("url") or "",
+                    "password": m.get("password") or "",
+                    "share_title": m.get("title") or "",
+                    "validity": m.get("validity") or "",
+                    "saved_at": m.get("saved_at") or 0,
+                }
+            )
+        return {
+            "ok": True,
+            "has_cookie": bool(_ext_quark_cookie()) or quark_official.is_authorized(),
+            "save_root": store.get_setting("quark_save_root", "") or "/Cue影音",
+            "items": rows,
+        }
+
+    @app.post("/api/quark/oauth/start")
+    def ext_quark_oauth_start():
+        _require_ext("ext_quark_enabled", "夸克扩展功能")
+        from . import quark_official
+
+        return quark_official.start_login()
+
+    @app.get("/api/quark/oauth/status")
+    def ext_quark_oauth_status():
+        from . import quark_official
+
+        st = quark_official.get_login_state()
+        if st.get("status") != "pending":
+            st["auth"] = quark_official.get_status()
+        return st
+
+    @app.post("/api/quark/oauth/cancel")
+    def ext_quark_oauth_cancel():
+        from . import quark_official
+
+        return quark_official.cancel_login()
+
+    @app.post("/api/quark/oauth/code")
+    def ext_quark_oauth_code(body: ExtOAuthCodeBody):
+        _require_ext("ext_quark_enabled", "夸克扩展功能")
+        from . import quark_official
+
+        return quark_official.login_with_code(body.code)
+
+    @app.post("/api/quark/oauth/unbind")
+    def ext_quark_oauth_unbind():
+        _require_ext("ext_quark_enabled", "夸克扩展功能")
+        from . import quark_official
+
+        return quark_official.clear_local_auth()
+
+    @app.post("/api/quark/match-now")
+    def ext_quark_match_now():
+        _require_ext("ext_quark_enabled", "夸克扩展功能")
+        from .quark_pan import run_quark_watch_pass
+
+        def _run():
+            try:
+                run_quark_watch_pass(store, _ext_quark_cookie, limit=15)
+            except Exception:
+                pass
+
+        threading.Thread(target=_run, daemon=True, name="cue-ext-quark-match-now").start()
+        return {"ok": True, "started": True}
 
     @app.post("/api/resources/{rid}/resolve")
     def resolve_resource(rid: str):
