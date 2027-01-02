@@ -61,6 +61,7 @@ _FNOS_RELAY_DOMAINS = (
 _SAFE_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
 REMOTE_PBKDF2_ITERATIONS = 200_000
 REMOTE_SESSION_TTL = 30 * 86400
+DRIVE_KINDS = ("p115", "quark", "cd2")
 CSRF_TOKEN_TTL = 86400
 
 
@@ -614,6 +615,7 @@ class Store:
                   info_hash TEXT NOT NULL, downloader_id TEXT NOT NULL, folder TEXT NOT NULL,
                   status TEXT NOT NULL DEFAULT 'queued', progress REAL NOT NULL DEFAULT 0,
                   message TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]',
+                  remote_id TEXT NOT NULL DEFAULT '',
                   created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(info_hash,downloader_id));
                 CREATE TABLE IF NOT EXISTS resources(id TEXT PRIMARY KEY, source_id TEXT NOT NULL,
                   title TEXT NOT NULL, data TEXT NOT NULL, created REAL NOT NULL);
@@ -642,6 +644,8 @@ class Store:
                 if "webhook_notified" not in task_columns:
                     db.execute("ALTER TABLE tasks ADD COLUMN webhook_notified INTEGER NOT NULL DEFAULT 0")
                     db.execute("UPDATE tasks SET webhook_notified=1 WHERE status='completed'")
+                if "remote_id" not in task_columns:
+                    db.execute("ALTER TABLE tasks ADD COLUMN remote_id TEXT NOT NULL DEFAULT ''")
         except PermissionError as exc:
             raise PermissionError(perm_msg) from exc
         except sqlite3.OperationalError as exc:
@@ -891,7 +895,7 @@ class Store:
 
         cid = obj.get("id") or uuid.uuid4().hex
         kind = obj["kind"]
-        if kind not in ("alist", "json", "cd2", "gateway", "p115"):
+        if kind not in ("alist", "json", "cd2", "gateway", "p115", "quark"):
             raise ValueError("未知连接类型")
         with self.write_db() as db:
             config = dict(obj.get("config", {}))
@@ -899,7 +903,7 @@ class Store:
                 old_row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
                 old = self._decode_connection(old_row, private=True) if old_row else None
                 if old and not old.get("broken") and old["kind"] == kind:
-                    if kind == "p115":
+                    if kind in ("p115", "quark"):
                         for field in ("cookie", "account", "uid"):
                             if not config.get(field):
                                 config[field] = old["config"].get(field, "")
@@ -910,6 +914,10 @@ class Store:
             if kind == "p115":
                 if not config.get("cookie"):
                     raise ValueError("请先用 115 App 扫码登录")
+                config["root"] = normalize_cloud_path(config.get("root"), default="/Cue影音")
+            elif kind == "quark":
+                if not config.get("cookie"):
+                    raise ValueError("请先用夸克 App 扫码登录")
                 config["root"] = normalize_cloud_path(config.get("root"), default="/Cue影音")
             else:
                 url = urlsplit(config.get("url", ""))
@@ -982,6 +990,33 @@ class Store:
                     if isinstance(sub, dict) and sub.get("downloader_id") == cid:
                         raise ValueError("连接仍被订阅使用")
             db.execute("DELETE FROM connections WHERE id=?", (cid,))
+            if self._db_setting(db, "active_drive_id") == cid:
+                db.execute("DELETE FROM settings WHERE key='active_drive_id'")
+
+    @staticmethod
+    def _db_setting(db, key):
+        row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return str(row[0]) if row else ""
+
+    def set_active_drive(self, cid: str):
+        if cid:
+            self.set_setting("active_drive_id", cid)
+
+    def active_drive(self, conns_list=None):
+        conns = self.connections() if conns_list is None else conns_list
+        drives = [c for c in conns if c["kind"] in DRIVE_KINDS and c["enabled"]]
+        if not drives:
+            return None
+        preferred_id = self.get_setting("active_drive_id", "")
+        if preferred_id:
+            for c in drives:
+                if c["id"] == preferred_id:
+                    return c
+        for kind in DRIVE_KINDS:
+            for c in drives:
+                if c["kind"] == kind:
+                    return c
+        return None
 
     def enqueue(self, title, magnet, downloader_id, root):
         canonical_magnet, h = normalize_magnet(magnet)
@@ -999,7 +1034,8 @@ class Store:
                 tid, old_status = existing[0], existing[1]
                 if old_status in ("cancelled", "failed"):
                     db.execute(
-                        "UPDATE tasks SET title=?,magnet=?,folder=?,status='queued',progress=0,message='已重新提交',webhook_notified=0,updated=? WHERE id=?",
+                        "UPDATE tasks SET title=?,magnet=?,folder=?,status='queued',progress=0,"
+                        "message='已重新提交',files='[]',remote_id='',webhook_notified=0,updated=? WHERE id=?",
                         (title[:200], canonical_magnet, folder, now, tid),
                     )
             else:
@@ -1035,12 +1071,18 @@ class Store:
             )
 
     def unbind_p115(self):
+        return self.unbind_drive("p115")
+
+    def unbind_drive(self, kind: str = "p115"):
+        if kind not in DRIVE_KINDS:
+            raise ValueError("未知网盘连接类型")
         now = time.time()
+        label = {"p115": " 115 ", "quark": "夸克", "cd2": " CD2 "}.get(kind, "网盘")
         with self.write_db() as db:
-            p115_ids = [
-                r[0] for r in db.execute("SELECT id FROM connections WHERE kind='p115'").fetchall()
+            removed_ids = [
+                r[0] for r in db.execute("SELECT id FROM connections WHERE kind=?", (kind,)).fetchall()
             ]
-            for cid in p115_ids:
+            for cid in removed_ids:
                 active_tids = [
                     r[0]
                     for r in db.execute(
@@ -1054,13 +1096,17 @@ class Store:
                         (tid,),
                     )
                 db.execute(
-                    "UPDATE tasks SET status='cancelled',message='已解绑 115 连接',updated=? "
+                    "UPDATE tasks SET status='cancelled',message=?,updated=? "
                     "WHERE downloader_id=? AND status NOT IN ('completed','cancelled')",
-                    (now, cid),
+                    (f"已解绑{label}连接", now, cid),
                 )
                 db.execute("DELETE FROM connections WHERE id=?", (cid,))
+            if removed_ids and self._db_setting(db, "active_drive_id") in removed_ids:
+                db.execute("DELETE FROM settings WHERE key='active_drive_id'")
+            placeholders = ",".join("?" for _ in DRIVE_KINDS)
             fallback_row = db.execute(
-                "SELECT id FROM connections WHERE kind IN ('p115','cd2') AND enabled=1 ORDER BY rowid LIMIT 1"
+                f"SELECT id FROM connections WHERE kind IN ({placeholders}) AND enabled=1 ORDER BY rowid LIMIT 1",
+                DRIVE_KINDS,
             ).fetchone()
             fallback_drive_id = fallback_row[0] if fallback_row else ""
             for (raw_sub,) in db.execute("SELECT data FROM subscriptions ORDER BY rowid").fetchall():
@@ -1068,14 +1114,14 @@ class Store:
                     sub = json.loads(raw_sub)
                 except ValueError:
                     continue
-                if sub.get("downloader_id") in p115_ids or (not fallback_drive_id and sub.get("auto_download")):
+                if sub.get("downloader_id") in removed_ids or (not fallback_drive_id and sub.get("auto_download")):
                     if fallback_drive_id and sub.get("auto_download"):
                         sub["downloader_id"] = fallback_drive_id
                     else:
                         sub["auto_download"] = False
                         sub["downloader_id"] = ""
                     db.execute("UPDATE subscriptions SET data=? WHERE id=?", (json.dumps(sub), sub["id"]))
-        return p115_ids
+        return removed_ids
 
     @staticmethod
     def _decode_task(row):
@@ -1099,7 +1145,7 @@ class Store:
         return [self._decode_task(row) for row in rows]
 
     def update_task(self, tid, **fields):
-        allowed = {"status", "progress", "message", "files"}
+        allowed = {"status", "progress", "message", "files", "remote_id"}
         if not fields or not fields.keys() <= allowed:
             raise ValueError("非法任务更新")
         if "files" in fields:

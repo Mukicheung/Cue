@@ -323,6 +323,7 @@
     pendingSheetRefresh: false,
     setupMode: "115",
     settingsMode: "115",
+    cloudProvider: "p115",
     qrApp: "alipaymini",
     qr: null,
     qrScope: "",
@@ -339,6 +340,37 @@
     fallbackPosterCache: new Map(),
     prefetchedPosters: new Set(),
   };
+
+  function activeDrive() {
+    return state.data?.drive || null;
+  }
+
+  function driveBrandForKind(kind) {
+    return kind === "quark" ? "夸克" : "115";
+  }
+
+  function driveBrand() {
+    return driveBrandForKind(activeDrive()?.kind);
+  }
+
+  function cloudProviderChoice() {
+    if (state.cloudProvider === "quark" || state.cloudProvider === "p115") return state.cloudProvider;
+    return activeDrive()?.kind === "quark" ? "quark" : "p115";
+  }
+
+  function providerBrand(provider) {
+    return driveBrandForKind(provider);
+  }
+
+  function renderCloudProviderTabs(action) {
+    const provider = cloudProviderChoice();
+    return `
+      <div class="segmented compact cloud-provider-tabs" role="tablist" aria-label="选择网盘服务">
+        <button type="button" role="tab" aria-selected="${provider === "p115"}" class="${provider === "p115" ? "active" : ""}" data-action="${action}" data-provider="p115">115 网盘</button>
+        <button type="button" role="tab" aria-selected="${provider === "quark"}" class="${provider === "quark" ? "active" : ""}" data-action="${action}" data-provider="quark">夸克网盘</button>
+      </div>
+    `;
+  }
 
   function defaultDeckIndex(len) {
     if (len <= 0) return 0;
@@ -1385,8 +1417,16 @@
     return { byId, byHash, byCleanTitle };
   }
 
+  function taskSupportsReadd(task) {
+    if (!task || task.status !== "completed") return false;
+    const connections = state.data?.connections || [];
+    const conn = connections.find((c) => c.id === task.downloader_id);
+    return (conn?.kind || state.data?.drive_kind) === "quark";
+  }
+
   function buildFeaturedDeck() {
     const is115Mode = state.data?.mode === "115";
+    const brand = driveBrand();
     const { byCleanTitle } = taskMaps();
     return FEATURED_FILMS.map((f) => {
       const matchedTask = is115Mode ? byCleanTitle.get(cleanMovieTitle(f.title).toLowerCase()) : null;
@@ -1394,14 +1434,14 @@
       let metaText = `${f.year} · ${f.spec}`;
       if (is115Mode && matchedTask?.status === "completed") {
         statusTone = "ok";
-        metaText = `${f.year} · 已入库 115`;
+        metaText = `${f.year} · 已入库 ${brand}`;
       } else if (
         is115Mode &&
         matchedTask &&
         ["queued", "submitted", "downloading", "downloaded"].includes(matchedTask.status)
       ) {
         statusTone = "blue";
-        metaText = `${f.year} · 正在存 115`;
+        metaText = `${f.year} · 正在存 ${brand}`;
       }
       return {
         key: f.key,
@@ -1420,6 +1460,7 @@
     const d = state.data;
     if (!d) return [];
     const is115Mode = d.mode === "115";
+    const brand = driveBrand();
     const items = [];
     const seenTitles = new Set();
     const wlByCleanTitle = new Map();
@@ -1455,14 +1496,14 @@
           matchedWl?.poster || localMatch?.poster || makeFallbackPoster(clean, t.year || matchedWl?.year);
 
         let statusTone = "ok";
-        let statusMeta = "已入库 115";
+        let statusMeta = `已入库 ${brand}`;
         if (t.status === "downloading") {
           const pct = Math.round(t.progress || 0);
           statusTone = "blue";
           statusMeta = `正在入库 ${pct}%`;
         } else if (["queued", "submitting", "submitted", "downloaded"].includes(t.status)) {
           statusTone = "blue";
-          statusMeta = "正在入库 115";
+          statusMeta = `正在入库 ${brand}`;
         } else if (t.status === "failed") {
           statusTone = "";
           statusMeta = "入库失败";
@@ -1504,7 +1545,7 @@
 
       if (is115Mode && linkedTask?.status === "completed") {
         statusTone = "ok";
-        statusMeta = "已入库 115";
+        statusMeta = `已入库 ${brand}`;
       } else if (w.status === "ready_magnet" && w.best_magnet) {
         const rTag = formatRes(w.best_resolution);
         statusTone = "ok";
@@ -1569,21 +1610,22 @@
     } else {
       modePill.hidden = false;
       modeDot.className = "status-dot";
+      const brand = driveBrand();
       if (d.mode === "115") {
         if (d.has_115) {
           modeDot.classList.add("ok");
-          const acct = d.drive?.config?.account || d.drive?.name || "115";
-          modeLabel.textContent = "115 自动入库";
+          const acct = d.drive?.config?.account || d.drive?.name || brand;
+          modeLabel.textContent = `${brand} 自动入库`;
           modePill.title = `${acct} · 保存到 ${d.drive?.config?.root || "/Cue影音"}`;
         } else {
           modeDot.classList.add("warn");
-          modeLabel.textContent = "连接 115";
-          modePill.title = "点击扫码连接 115 网盘或切换纯复制磁力";
+          modeLabel.textContent = "连接网盘";
+          modePill.title = "点击扫码连接 115 / 夸克网盘或切换纯复制磁力";
         }
       } else {
         modeDot.classList.add("blue");
         modeLabel.textContent = "纯复制磁力";
-        modePill.title = "当前为纯复制磁力模式 · 点击可连接 115 网盘";
+        modePill.title = "当前为纯复制磁力模式 · 点击可连接 115 / 夸克网盘";
       }
     }
 
@@ -1606,7 +1648,7 @@
     }
 
     if (d.demo_mode) {
-      syncDoubanTopBtn.textContent = "绑定豆瓣 / 115";
+      syncDoubanTopBtn.textContent = "绑定豆瓣 / 网盘";
       syncDoubanTopBtn.title = "一行命令部署到你的电脑或飞牛 NAS 即可绑定私人账号";
     } else if (d.douban) {
       const disp = doubanDisplayName(d.douban);
@@ -1628,7 +1670,7 @@
     if (openSheetLabel && openSheetBtn) {
       if (d.mode === "115") {
         openSheetLabel.textContent = "列表 / 任务";
-        openSheetBtn.title = "查看豆瓣想看列表与 115 入库任务";
+        openSheetBtn.title = `查看豆瓣想看列表与 ${driveBrand()} 入库任务`;
       } else {
         openSheetLabel.textContent = "列表";
         openSheetBtn.title = "查看想看片单列表";
@@ -1645,16 +1687,17 @@
   function computeHeroSubtitle() {
     const d = state.data;
     if (!d) return "";
+    const brand = driveBrand();
     if (activeDeckKey() === "mine") {
       const wl = d.watchlist || [];
       const wlCount = wl.length;
       if (d.mode === "115") {
         const completedCount = (d.tasks || []).filter((t) => t.status === "completed").length;
         if (d.douban) {
-          return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部 · 已入 115 网盘 ${completedCount} 部`;
+          return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部 · 已入 ${brand} 网盘 ${completedCount} 部`;
         }
         if (completedCount > 0) {
-          return `我的片库 · 已入 115 网盘 ${completedCount} 部`;
+          return `我的片库 · 已入 ${brand} 网盘 ${completedCount} 部`;
         }
         return "绑定豆瓣或存入影片后，你的私人海报墙会自动呈现在这里";
       }
@@ -1674,8 +1717,8 @@
     }
     if (d.mode === "115") {
       return d.has_115
-        ? "在豆瓣点一下「想看」，自动收 4K / 1080P 高清片存入 115 网盘"
-        : "点海报即刻搜 4K 高清片；连接 115 后可全自动离线入库";
+        ? `在豆瓣点一下「想看」，自动收 4K / 1080P 高清片存入 ${brand} 网盘`
+        : "点海报即刻搜 4K 高清片；连接 115 / 夸克后可全自动离线入库";
     }
     return "点任意海报即刻搜 4K / 1080P 高清片源，一键复制磁力链";
   }
@@ -2113,7 +2156,7 @@
       return `
         <div class="mine-empty-stage">
           <h2 class="mine-empty-title">在你的设备上开启私人片单与自动入库</h2>
-          <p class="mine-empty-desc">当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可扫码绑定 115 与豆瓣「想看」24 小时自动入库，登录态 100% 保存在你本地。</p>
+          <p class="mine-empty-desc">当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可扫码绑定 115 / 夸克网盘与豆瓣「想看」24 小时自动入库，登录态 100% 保存在你本地。</p>
           <div class="mine-empty-actions">
             <button type="button" class="primary btn-sm" data-action="open-settings-douban">两分钟部署到本机</button>
             <button type="button" class="ghost btn-sm" data-action="switch-deck" data-deck="featured">返回 4K 精选</button>
@@ -2593,6 +2636,7 @@
 
     const mode = state.data?.mode || "magnet";
     const has115 = Boolean(state.data?.has_115);
+    const brand = driveBrand();
     const { deduped, filtered } = getProcessedSearchItems();
     const { byId: tasksById, byHash: tasksByHash } = taskMaps();
 
@@ -2633,17 +2677,19 @@
 
         if (mode === "115") {
           if (matchedTask && matchedTask.status === "completed") {
-            primaryBtn = `<span class="badge ok">已入库 115</span>`;
+            primaryBtn = taskSupportsReadd(matchedTask)
+              ? `<button type="button" class="badge ok" data-action="task-readd" data-tid="${esc(matchedTask.id)}" title="若网盘文件已删除，点击将重新添加">已入库 ${brand}</button>`
+              : `<span class="badge ok">已入库 ${brand}</span>`;
           } else if (
             matchedTask &&
             ["queued", "submitting", "submitted", "downloading", "downloaded"].includes(matchedTask.status)
           ) {
             const pct = matchedTask.status === "downloading" ? ` ${Math.round(matchedTask.progress || 0)}%` : "";
-            primaryBtn = `<span class="badge blue num">正在存 115${pct}</span>`;
+            primaryBtn = `<span class="badge blue num">正在存 ${brand}${pct}</span>`;
           } else if (has115) {
-            primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-115" data-rid="${esc(it.id)}">存 115</button>`;
+            primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-115" data-rid="${esc(it.id)}">存 ${brand}</button>`;
           } else {
-            primaryBtn = `<button type="button" class="primary btn-sm" data-action="open-115-bind">连接 115</button>`;
+            primaryBtn = `<button type="button" class="primary btn-sm" data-action="open-115-bind">连接网盘</button>`;
           }
           secondaryBtn = `<button type="button" class="text-link muted${copyBtnCls}" data-action="copy-magnet" data-rid="${esc(it.id)}" data-orig-label="复制磁力"${magAttr}${copyBtnDisabled}>${copyBtnLabel}</button>`;
         } else {
@@ -2709,6 +2755,7 @@
     const wl = d.watchlist || [];
     const sub = d.douban;
     const is115Mode = d.mode === "115";
+    const brand = driveBrand();
     const kw = state.sheetFilter.trim().toLowerCase();
     const filteredWl = kw
       ? wl.filter(
@@ -2735,11 +2782,17 @@
 
         if (is115Mode && linked) {
           if (linked.status === "completed") {
-            badge = `<span class="badge ok">已入库 115</span>`;
+            badge = taskSupportsReadd(linked)
+              ? `<button type="button" class="badge ok" data-action="task-readd" data-tid="${esc(linked.id)}" title="若网盘文件已删除，点击将重新添加">已入库 ${brand}</button>`
+              : `<span class="badge ok">已入库 ${brand}</span>`;
             extraBtn = `<button type="button" class="ghost btn-sm" data-action="quick-search" data-title="${esc(clean)}">重搜</button>`;
           } else if (["queued", "submitting", "submitted", "downloading", "downloaded"].includes(linked.status)) {
-            badge = `<span class="badge blue">正在存 115</span>`;
+            badge = `<span class="badge blue">正在存 ${brand}</span>`;
             extraBtn = "";
+          } else if (linked.status === "failed") {
+            badge = `<span class="badge danger">入库失败</span>`;
+          } else if (linked.status === "needs_review") {
+            badge = `<span class="badge warn">入库待核对</span>`;
           }
         } else if (w.status === "ready_magnet" && w.best_magnet) {
           const rTag = formatRes(w.best_resolution);
@@ -2783,13 +2836,14 @@
     }
     const isWl = !is115Mode || state.sheetTab !== "tasks";
     const sub = d.douban;
+    const brand = driveBrand();
 
     let bodyHtml = "";
     if (isWl) {
       if (d.demo_mode) {
         bodyHtml = `
           <div class="empty-row">
-            <span>当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可绑定豆瓣「想看」与 115 网盘全自动入库。</span>
+            <span>当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可绑定豆瓣「想看」与 115 / 夸克网盘全自动入库。</span>
             <button type="button" class="primary btn-sm" data-action="open-settings-douban">两分钟部署到本机</button>
           </div>
         `;
@@ -2839,8 +2893,12 @@
           let subInfoHtml = `<span>${esc(t.folder || t.message || "")}</span>`;
 
           if (t.status === "completed") {
-            badge = `<span class="badge ok">已入库 115</span>`;
+            badge = `<span class="badge ok">已入库 ${brand}</span>`;
+            const readdBtn = taskSupportsReadd(t)
+              ? `<button type="button" class="ghost btn-sm" data-action="task-readd" data-tid="${esc(t.id)}">重新添加</button>`
+              : "";
             actions = `
+              ${readdBtn}
               <button type="button" class="text-link muted" data-action="focus-on-stage" data-key="task-${esc(t.id)}" data-clean="${esc(cleanMovieTitle(t.title).toLowerCase())}">舞台定位</button>
               <button type="button" class="text-link muted" data-action="task-delete" data-tid="${esc(t.id)}">移除记录</button>
             `;
@@ -2853,8 +2911,8 @@
             subInfoHtml = `<span>${esc(t.message || t.folder || "")}</span>`;
           } else if (t.status === "failed") {
             badge = `<span class="badge danger">失败</span>`;
-            // 优先醒目展示真实 115 错误原因，不再被 t.folder 短路吞掉
-            subInfoHtml = `<span class="task-err-text">${esc(t.message || "提交失败，请检查 115 登录态或离线配额")}</span>`;
+            // 优先醒目展示真实网盘错误原因，不再被 t.folder 短路吞掉
+            subInfoHtml = `<span class="task-err-text">${esc(t.message || `提交失败，请检查 ${brand} 登录态或离线配额`)}</span>`;
             actions = `
               <button type="button" class="ghost btn-sm" data-action="task-retry" data-tid="${esc(t.id)}">重试</button>
               <button type="button" class="text-link danger" data-action="task-delete" data-tid="${esc(t.id)}">移除</button>
@@ -2883,7 +2941,7 @@
 
       bodyHtml = taskRows
         ? `<ul class="row-list ${animateRows ? "stagger-in" : ""}">${taskRows}</ul>`
-        : `<div class="empty-row">暂无 115 入库记录，搜到影片点“存 115”后会出现在这里。</div>`;
+        : `<div class="empty-row">暂无 ${brand} 入库记录，搜到影片点“存 ${brand}”后会出现在这里。</div>`;
     }
 
     const headerTitle = is115Mode ? "我的片单与入库" : "我的想看片单";
@@ -2891,7 +2949,7 @@
       ? `
         <div class="segmented compact" role="tablist">
           <button type="button" class="${isWl ? "active" : ""}" data-action="sheet-tab" data-tab="watchlist">豆瓣想看 (${wl.length})</button>
-          <button type="button" class="${!isWl ? "active" : ""}" data-action="sheet-tab" data-tab="tasks">115 入库 (${tasks.length})</button>
+          <button type="button" class="${!isWl ? "active" : ""}" data-action="sheet-tab" data-tab="tasks">${brand} 入库 (${tasks.length})</button>
         </div>
       `
       : `<span class="drawer-sub num">${sub ? `共 ${wl.length} 部` : ""}</span>`;
@@ -2919,7 +2977,7 @@
     openDrawerWithMode("sheet", renderSheetDrawerHtml(true), { historyDepth: 1 });
   }
 
-  /* ---------- 115 多通道扫码登录与目录浏览器 ---------- */
+  /* ---------- 115 / 夸克多通道扫码登录与目录浏览器 ---------- */
 
   function isQrScopeMounted(scope) {
     return scope === "settings" ? Boolean(dialogEl && dialogEl.open && !state.dialogClosing) : state.view === "setup";
@@ -2934,28 +2992,36 @@
     state.qrPolling = false;
   }
 
-  async function startQrLogin(scope, appChannel = state.qrApp) {
+  async function startQrLogin(scope, appChannel = state.qrApp, provider = cloudProviderChoice()) {
     stopQrPoll();
+    const providerKind = provider === "quark" ? "quark" : "p115";
+    const brand = providerBrand(providerKind);
     state.qrApp = appChannel || "alipaymini";
+    state.cloudProvider = providerKind;
     const sessionId = state.qrSessionId;
     state.qrScope = scope;
-    state.qr = { loading: true, app: state.qrApp, statusText: "正在获取 115 登录二维码..." };
+    state.qr = { loading: true, provider: providerKind, app: state.qrApp, statusText: `正在获取 ${brand} 登录二维码...` };
     refreshQrSlot();
     try {
-      const tok = await api("/api/115/qr/start", { method: "POST", body: { app: state.qrApp } });
+      const tok =
+        providerKind === "quark"
+          ? await api("/api/quark/qr/start", { method: "POST", body: {} })
+          : await api("/api/115/qr/start", { method: "POST", body: { app: state.qrApp } });
       if (sessionId !== state.qrSessionId || !isQrScopeMounted(scope)) return;
       state.qr = {
         ...tok,
+        provider: providerKind,
         loading: false,
         done: false,
         expired: false,
-        statusText: "打开手机 115 App 扫一扫",
+        statusText:
+          providerKind === "quark" ? "打开手机夸克 App 扫一扫" : "打开手机 115 App 扫一扫",
       };
       refreshQrSlot();
       scheduleQrPoll(sessionId);
     } catch (err) {
       if (sessionId !== state.qrSessionId || !isQrScopeMounted(scope)) return;
-      state.qr = { error: sanitizeUserErrorMessage(err, "无法获取二维码，请检查网络连接") };
+      state.qr = { provider: providerKind, error: sanitizeUserErrorMessage(err, "无法获取二维码，请检查网络连接") };
       refreshQrSlot();
     }
   }
@@ -2978,31 +3044,41 @@
     }
     if (!state.qr || state.qr.done || state.qr.expired || state.qrPolling) return;
     state.qrPolling = true;
-    const currentUid = state.qr.uid;
+    const provider = state.qr.provider === "quark" ? "quark" : "p115";
+    const brand = providerBrand(provider);
+    const currentId = provider === "quark" ? state.qr.token : state.qr.uid;
     const rootInput = $("#qr-root-input") || $("#settings-root-input") || $("#setup-root-input");
     const rootVal = (rootInput && rootInput.value.trim()) || state.data?.drive?.config?.root || "/Cue影音";
     try {
-      const res = await api("/api/115/qr/poll", {
-        method: "POST",
-        body: {
-          uid: state.qr.uid,
-          time: state.qr.time,
-          sign: state.qr.sign,
-          app: state.qr.app,
-          root: rootVal,
-        },
-      });
-      if (sessionId !== state.qrSessionId || !state.qr || state.qr.uid !== currentUid) {
+      const res =
+        provider === "quark"
+          ? await api("/api/quark/qr/poll", {
+              method: "POST",
+              body: { token: state.qr.token, root: rootVal },
+            })
+          : await api("/api/115/qr/poll", {
+              method: "POST",
+              body: {
+                uid: state.qr.uid,
+                time: state.qr.time,
+                sign: state.qr.sign,
+                app: state.qr.app,
+                root: rootVal,
+              },
+            });
+      const sameQr = provider === "quark" ? state.qr?.token === currentId : state.qr?.uid === currentId;
+      if (sessionId !== state.qrSessionId || !state.qr || !sameQr) {
         state.qrPolling = false;
         return;
       }
       if (res.state === "confirmed") {
         stopQrPoll();
-        state.qr = { done: true, account: res.account, statusText: `已连上 115（${res.account}）` };
+        state.qr = { provider, done: true, account: res.account, statusText: `已连上 ${brand}（${res.account}）` };
+        state.cloudProvider = provider;
         await loadState({ silent: true });
         state.settingsMode = state.data?.mode || "115";
         refreshLiveSurfaces();
-        showToast(`已绑定 115（${res.account}）`);
+        showToast(`已绑定 ${brand}（${res.account}）`);
         if (scope === "settings") {
           if (dialogEl.open && !state.dialogClosing) {
             renderSettingsDialog({ preserveDrafts: true });
@@ -3025,7 +3101,8 @@
       scheduleQrPoll(sessionId);
     } catch (err) {
       state.qrPolling = false;
-      if (sessionId !== state.qrSessionId || !state.qr || state.qr.uid !== currentUid) return;
+      const sameQr = provider === "quark" ? state.qr?.token === currentId : state.qr?.uid === currentId;
+      if (sessionId !== state.qrSessionId || !state.qr || !sameQr) return;
       // 仅后端明确返回 4xx 业务错误才终止二维码；Safari "Load failed" / Chrome "Failed to fetch" / Firefox "NetworkError" 等一切网络闪断均保持轮询
       if (err?.isHttpError && err.status >= 400 && err.status < 500) {
         stopQrPoll();
@@ -3044,6 +3121,8 @@
     const q = state.qr;
     if (!q) return "";
     if (q.loading) return `<div class="help">${esc(q.statusText)}</div>`;
+    const provider = q.provider === "quark" ? "quark" : "p115";
+    const brand = providerBrand(provider);
     if (q.error) {
       return `
         <div class="help error">${esc(q.error)}</div>
@@ -3058,6 +3137,21 @@
       (opt) => `<option value="${esc(opt.value)}" ${state.qrApp === opt.value ? "selected" : ""}>${esc(opt.label)}</option>`
     ).join("");
 
+    const channelRow =
+      provider === "quark"
+        ? `<div class="qr-channel-row"><span class="qr-hint">打开夸克 App → 首页「扫一扫」确认登录即可。</span></div>`
+        : `
+          <div class="qr-channel-row">
+            <select id="qr-channel-select" class="select qr-channel-select" aria-label="115 登录通道">
+              ${channelOpts}
+            </select>
+          </div>`;
+
+    const hintText =
+      provider === "quark"
+        ? "请使用手机夸克 App 扫码并确认登录；二维码仅用于本次绑定，登录态加密保存在本地。"
+        : "统一使用手机 115 App 扫一扫确认即可；默认小程序通道不会顶掉 NAS 上的网页或电视端会话。";
+
     const expiredOverlay = q.expired
       ? `
         <button type="button" class="qr-expired-mask" data-action="qr-retry" aria-label="点击刷新二维码">
@@ -3070,17 +3164,13 @@
     return `
       <div class="qr-panel">
         <div class="qr-frame">
-          <img class="qr-img" src="${esc(q.image_url)}" alt="115 登录二维码" loading="lazy" decoding="async" />
+          <img class="qr-img" src="${esc(q.image_url)}" alt="${esc(brand)} 登录二维码" loading="lazy" decoding="async" />
           ${expiredOverlay}
         </div>
         <div class="qr-info">
           <div class="qr-status">${esc(q.statusText)}</div>
-          <div class="qr-channel-row">
-            <select id="qr-channel-select" class="select qr-channel-select" aria-label="115 登录通道">
-              ${channelOpts}
-            </select>
-          </div>
-          <div class="qr-hint">统一使用手机 115 App 扫一扫确认即可；默认小程序通道不会顶掉 NAS 上的网页或电视端会话。</div>
+          ${channelRow}
+          <div class="qr-hint">${hintText}</div>
           <div class="btn-row">
             <button type="button" class="ghost btn-sm" data-action="qr-retry">刷新二维码</button>
             <button type="button" class="text-link muted" data-action="qr-cancel">收起</button>
@@ -3132,7 +3222,7 @@
   function renderFolderBrowserHtml() {
     const fb = state.folderBrowser;
     if (!fb) return "";
-    if (fb.loading) return `<div class="folder-picker"><div class="help">正在读取 115 目录...</div></div>`;
+    if (fb.loading) return `<div class="folder-picker"><div class="help">正在读取网盘目录...</div></div>`;
     if (fb.error) return `<div class="folder-picker"><div class="help error">${esc(fb.error)}</div></div>`;
     const up = parentPath(fb.path);
     const items = fb.folders
@@ -3180,24 +3270,35 @@
     const prevDoubanDraft = preserveDrafts ? $("#setup-douban-input")?.value : undefined;
     const doubanVal = prevDoubanDraft !== undefined ? prevDoubanDraft : d.douban ? d.douban.user_id : "";
     const drive = d.drive;
-    const rootVal = drive?.config?.root || "/Cue影音";
+    const provider = cloudProviderChoice();
+    const providerKind = provider === "quark" ? "quark" : "p115";
+    const brand = providerBrand(provider);
+    const providerDrive = drive && drive.kind === providerKind ? drive : null;
+    const rootVal = providerDrive?.config?.root || drive?.config?.root || "/Cue影音";
     const is115 = state.setupMode === "115";
+    const connectDesc =
+      provider === "quark"
+        ? "手机打开夸克 App 扫一下码，自动把找到的 4K / 1080P 影片存进夸克网盘目录，飞牛影视或 Infuse 就能直接看。"
+        : "手机打开 115 App 扫一下码，自动把找到的 4K / 1080P 影片存进网盘目录，飞牛影视或 Infuse 就能直接看。";
 
     const driveBlock = is115
-      ? drive
-        ? `
+      ? `
+          ${renderCloudProviderTabs("cloud-provider")}
+          ${
+            providerDrive
+              ? `
           <div class="connected-bar">
             <div class="connected-title">
               <span class="status-dot ok" aria-hidden="true"></span>
-              <span>已连接 ${esc(drive.config?.account || drive.name)}</span>
+              <span>已连接 ${esc(providerDrive.config?.account || providerDrive.name)}</span>
             </div>
             <div class="row-actions">
-              <button type="button" class="text-link" data-action="qr-start" data-scope="setup">重新扫码</button>
-              ${drive.kind === "p115" ? `<button type="button" class="text-link danger" data-action="unbind-115">解绑 115</button>` : ""}
+              <button type="button" class="text-link" data-action="qr-start" data-scope="setup" data-provider="${providerKind}">重新扫码</button>
+              <button type="button" class="text-link danger" data-action="unbind-drive" data-kind="${providerKind}">解绑 ${esc(brand)}</button>
             </div>
           </div>
           <div class="stack">
-            <label class="field-label" for="setup-root-input">影片保存到 115 的哪个目录（飞牛影视或 Infuse 直接挂该目录）</label>
+            <label class="field-label" for="setup-root-input">影片保存到 ${esc(brand)} 的哪个目录（飞牛影视或 Infuse 直接挂该目录）</label>
             <div class="input-row">
               <input id="setup-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" />
               <button type="button" class="ghost btn-sm" data-action="folder-browse" data-scope="setup">选择目录</button>
@@ -3206,16 +3307,18 @@
           <div id="folder-slot">${state.folderBrowser?.scope === "setup" ? renderFolderBrowserHtml() : ""}</div>
           <div id="qr-slot">${state.qrScope === "setup" ? renderQrBlockHtml() : ""}</div>
         `
-        : `
-          <div class="step-desc">手机打开 115 App 扫一下码，自动把找到的 4K / 1080P 影片存进网盘目录，飞牛影视或 Infuse 就能直接看。</div>
+              : `
+          <div class="step-desc">${connectDesc}</div>
           <div class="input-row">
-            <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="默认保存目录：/Cue影音" aria-label="115 保存目录" />
-            <button type="button" class="primary" data-action="qr-start" data-scope="setup">扫码绑定 115</button>
+            <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="默认保存目录：/Cue影音" aria-label="${esc(brand)} 保存目录" />
+            <button type="button" class="primary" data-action="qr-start" data-scope="setup" data-provider="${providerKind}">扫码绑定 ${esc(brand)}</button>
           </div>
           <div id="qr-slot">${state.qrScope === "setup" ? renderQrBlockHtml() : ""}</div>
         `
+          }
+        `
       : `
-          <div class="step-desc">不需要 115 也不需要 NAS。搜片和豆瓣追更都会自动整理好高清磁力链，点一下直接复制或唤起本机下载器。</div>
+          <div class="step-desc">不需要 115 或夸克网盘，也不需要 NAS。搜片和豆瓣追更都会自动整理好高清磁力链，点一下直接复制或唤起本机下载器。</div>
         `;
 
     contentEl.innerHTML = `
@@ -3238,9 +3341,9 @@
         <section class="step-block">
           <div class="step-kicker">第 2 步</div>
           <h2 class="step-title">片子找到后放哪里</h2>
-          <p class="step-desc">有 115 网盘走全自动入库；没有网盘就走纯复制磁力模式，界面清爽无多余提示。</p>
+          <p class="step-desc">有 115 或夸克网盘走全自动入库；没有网盘就走纯复制磁力模式，界面清爽无多余提示。</p>
           <div class="segmented" role="tablist" aria-label="保存方式">
-            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="setup-mode" data-mode="115">115 网盘全自动</button>
+            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="setup-mode" data-mode="115">网盘全自动</button>
             <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="setup-mode" data-mode="magnet">纯复制磁力</button>
           </div>
           <div class="mode-panel">${driveBlock}</div>
@@ -3437,7 +3540,7 @@ volumes:
         </div>
         <div class="dialog-body">
           <section class="setting-group" style="padding-bottom:12px;">
-            <p class="step-desc" style="margin:0;">公开体验站已开放 3D 海报舞台与 4K 搜片复制磁力。<strong>115 扫码与豆瓣 24 小时自动入库</strong>仅在你自己的设备上运行，凭据 100% 加密保存在本地。</p>
+            <p class="step-desc" style="margin:0;">公开体验站已开放 3D 海报舞台与 4K 搜片复制磁力。<strong>115 / 夸克网盘扫码与豆瓣 24 小时自动入库</strong>仅在你自己的设备上运行，凭据 100% 加密保存在本地。</p>
           </section>
 
           <section class="setting-group" style="padding:12px 0;">
@@ -3480,25 +3583,77 @@ volumes:
     const sub = d.douban;
     const drive = d.drive;
     const is115 = state.settingsMode === "115";
-    const rootVal = drive?.config?.root || "/Cue影音";
-    const sources = (d.connections || []).filter((c) => c.kind !== "p115" && c.kind !== "cd2");
+    const provider = cloudProviderChoice();
+    const providerKind = provider === "quark" ? "quark" : "p115";
+    const brand = providerBrand(provider);
+    const providerDrive = drive && drive.kind === providerKind ? drive : null;
+    const rootVal = providerDrive?.config?.root || drive?.config?.root || "/Cue影音";
+    const sources = (d.connections || []).filter(
+      (c) => c.kind !== "p115" && c.kind !== "quark" && c.kind !== "cd2"
+    );
     const cd2s = (d.connections || []).filter((c) => c.kind === "cd2");
     const baselineCount = (d.watchlist || []).filter(
       (w) => w.status === "baseline" || w.status === "needs_review"
     ).length;
+    const connectDesc =
+      provider === "quark"
+        ? "扫码直连夸克网盘，搜片和豆瓣想看自动离线入库，无需安装 CloudDrive2 或 AList。"
+        : "扫码直连 115 网盘，搜片和豆瓣想看自动离线入库，不需要装 CloudDrive2。";
+
+    const hasWebdav = Boolean(d.has_webdav || d.has_quark);
+    const shortcutOrdinal = hasWebdav ? 4 : 3;
+    const remoteOrdinal = 3 + (hasWebdav ? 1 : 0) + (d.shortcut_available ? 1 : 0);
+    let webdavSection = "";
+    if (hasWebdav) {
+      const lanBase = resolveLanBaseUrl(d) || String(window.location.origin || "").replace(/\/+$/, "");
+      const webdavUrl = lanBase ? `${lanBase}/dav` : String(d.webdav_url || "");
+      const hostOnly = lanBase ? lanBase.replace(/^https?:\/\//i, "") : "";
+      const authHint = d.remote_password_enabled
+        ? "从外网访问时用户名随意（如 cue），密码填下方「外网访问保护」里设置的访问密码。"
+        : "家庭局域网与 Tailscale 内免密直连，VidHub 的账号密码留空即可。";
+      webdavSection = `
+        <section class="setting-group">
+          <div class="setting-head">
+            <h3 class="setting-title">3. VidHub / Infuse WebDAV 挂载（夸克网盘）</h3>
+            <span class="badge blue">只读</span>
+          </div>
+          <p class="step-desc" style="margin-top:0;">在 VidHub 选择「文件源 → 添加文件源 → WebDAV」，填入下方地址即可直接浏览已绑定的夸克网盘和 <code>/Cue影音</code>，无需部署 AList。${esc(authHint)}</p>
+          ${
+            webdavUrl
+              ? `
+          <div class="input-row" style="margin-bottom:10px;">
+            <input class="input num" type="text" readonly value="${esc(webdavUrl)}" aria-label="WebDAV 挂载地址" />
+            <button type="button" class="primary btn-sm" data-action="copy-lan-url" data-url="${esc(webdavUrl)}" data-toast="已复制 WebDAV 挂载地址">复制地址</button>
+          </div>
+          `
+              : `
+          <p class="help" style="margin:0 0 10px;">在 VidHub 添加 WebDAV，地址填 <code>http://这台设备的局域网IP:${esc(window.location.port || "8766")}/dav</code>。</p>
+          `
+          }
+          <p class="help" style="margin:0;">${
+            hostOnly
+              ? `VidHub 里服务器地址可填 <code>${esc(hostOnly)}</code>、路径填 <code>/dav</code>，或直接使用上方完整地址；`
+              : ""
+          }如果显示的是 VPN / 虚拟网卡 IP，请换成这台电脑真实的 Wi-Fi 局域网 IP。此入口只读，不会修改或删除网盘文件。</p>
+        </section>
+      `;
+    }
 
     const modeSection = is115
-      ? drive
-        ? `
+      ? `
+          ${renderCloudProviderTabs("cloud-provider")}
+          ${
+            providerDrive
+              ? `
           <div class="mode-panel">
             <div class="connected-bar">
               <div class="connected-title">
                 <span class="status-dot ok" aria-hidden="true"></span>
-                <span>已连接 · ${esc(drive.config?.account || drive.name)}</span>
+                <span>已连接 · ${esc(providerDrive.config?.account || providerDrive.name)}</span>
               </div>
               <div class="row-actions">
-                <button type="button" class="text-link" data-action="qr-start" data-scope="settings">换号重扫</button>
-                ${drive.kind === "p115" ? `<button type="button" class="text-link danger" data-action="unbind-115">退出 / 解绑 115</button>` : ""}
+                <button type="button" class="text-link" data-action="qr-start" data-scope="settings" data-provider="${providerKind}">换号重扫</button>
+                <button type="button" class="text-link danger" data-action="unbind-drive" data-kind="${providerKind}">退出 / 解绑 ${esc(brand)}</button>
               </div>
             </div>
             <div class="stack">
@@ -3513,19 +3668,21 @@ volumes:
             <div id="qr-slot">${state.qrScope === "settings" ? renderQrBlockHtml() : ""}</div>
           </div>
         `
-        : `
+              : `
           <div class="mode-panel">
-            <p class="step-desc">扫码直连 115 网盘，搜片和豆瓣想看自动离线入库，不需要装 CloudDrive2。</p>
+            <p class="step-desc">${connectDesc}</p>
             <div class="input-row">
-              <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" aria-label="115 保存目录" />
-              <button type="button" class="primary btn-sm" data-action="qr-start" data-scope="settings">扫码绑定 115</button>
+              <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" aria-label="${esc(brand)} 保存目录" />
+              <button type="button" class="primary btn-sm" data-action="qr-start" data-scope="settings" data-provider="${providerKind}">扫码绑定 ${esc(brand)}</button>
             </div>
             <div id="qr-slot">${state.qrScope === "settings" ? renderQrBlockHtml() : ""}</div>
           </div>
         `
+          }
+        `
       : `
           <div class="mode-panel">
-            <p class="step-desc">纯复制磁力模式：不依赖 115 和 NAS，搜片和豆瓣监测都只提取高清磁力链，一键复制或唤起本机下载器。</p>
+            <p class="step-desc">纯复制磁力模式：不依赖网盘和 NAS，搜片和豆瓣监测都只提取高清磁力链，一键复制或唤起本机下载器。</p>
             ${
               d.mode === "magnet"
                 ? `<button type="button" class="ghost btn-sm" disabled>当前已是此模式</button>`
@@ -3617,11 +3774,13 @@ volumes:
             <h3 class="setting-title">2. 影片去向</h3>
           </div>
           <div class="segmented" role="tablist" aria-label="影片去向">
-            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="settings-mode" data-mode="115">115 网盘全自动</button>
+            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="settings-mode" data-mode="115">网盘全自动</button>
             <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
           </div>
           ${modeSection}
         </section>
+
+        ${webdavSection}
 
         ${
           d.shortcut_available
@@ -3638,7 +3797,7 @@ volumes:
                 return `
         <section class="setting-group">
           <div class="setting-head">
-            <h3 class="setting-title">3. iPhone 侧键识屏入库（Action Button / 轻点背面）</h3>
+            <h3 class="setting-title">${shortcutOrdinal}. iPhone 侧键识屏入库（Action Button / 轻点背面）</h3>
           </div>
           <p class="step-desc" style="margin-top:0;">在同一个 Wi-Fi 下安装快捷指令并粘贴下方接口地址（<strong>切勿填 <code>127.0.0.1</code> 或 <code>localhost</code></strong>）；刷到电影画面按一下侧键即可自动识屏入库。</p>
           ${lanRowHtml}
@@ -3653,7 +3812,7 @@ volumes:
 
         <section class="setting-group">
           <div class="setting-head">
-            <h3 class="setting-title">${d.shortcut_available ? "4" : "3"}. 外网访问保护</h3>
+            <h3 class="setting-title">${remoteOrdinal}. 外网访问保护</h3>
             <span class="badge ${d.remote_password_enabled ? "blue" : ""}">${
               d.remote_password_enabled ? "局域网免密 · 外网凭密码访问" : "局域网免密 · 外网已自动拦截"
             }</span>
@@ -3777,14 +3936,14 @@ volumes:
                 <input id="imp-title" class="input" type="text" placeholder="片名，例如 沙丘 2 2024" required />
                 <input id="imp-magnet" class="input" type="text" placeholder="magnet:?xt=urn:btih:..." required />
                 <div class="btn-row">
-                  <button type="submit" class="ghost btn-sm">${d.mode === "115" && d.has_115 ? "存到 115" : "保存到本地列表"}</button>
+                  <button type="submit" class="ghost btn-sm">${d.mode === "115" && d.has_115 ? `存到 ${driveBrand()}` : "保存到本地列表"}</button>
                 </div>
               </form>
             </div>
 
             <div class="sub-block">
               <h4>旧版 CloudDrive2（CD2）兼容</h4>
-              ${cd2ListHtml ? `<ul class="row-list">${cd2ListHtml}</ul>` : `<p class="help">普通用户直接用上方 115 扫码即可，无需配置 CD2。</p>`}
+              ${cd2ListHtml ? `<ul class="row-list">${cd2ListHtml}</ul>` : `<p class="help">普通用户直接用上方 115 / 夸克扫码即可，无需配置 CD2。</p>`}
               <form id="add-cd2-form" class="stack">
                 <input id="cd2-url" class="input" type="url" placeholder="http://192.168.x.x:19798" required />
                 <input id="cd2-root" class="input" type="text" placeholder="/115open/电影" required />
@@ -3865,6 +4024,7 @@ volumes:
     }
     if (!silent) {
       state.setupMode = data.has_115 ? "115" : data.mode || "magnet";
+      state.cloudProvider = data.drive?.kind === "quark" ? "quark" : "p115";
       // 开箱第 0 秒直达满血 3D Cover Flow 海报舞台，仅当非演示模式且 URL 显式带 #setup 才进向导页
       const wantSetup = !data.demo_mode && window.location.hash === "#setup";
       state.view = wantSetup ? "setup" : "home";
@@ -4094,7 +4254,7 @@ volumes:
     }
     if (state.setupMode === "115") {
       if (!state.data?.has_115) {
-        showToast("请先点上方“扫码绑定 115”，或切到“纯复制磁力”模式");
+        showToast(`请先点上方“扫码绑定${driveBrand()}网盘”，或切到“纯复制磁力”模式`);
         if (finishBtn) finishBtn.textContent = origText;
         return;
       }
@@ -4287,26 +4447,42 @@ volumes:
         if (window.location.hash === "#setup") history.replaceState(null, "", "#home");
         await loadState({ silent: false });
       } else if (action === "qr-start") {
-        await startQrLogin(btn.dataset.scope || "settings", state.qrApp);
+        await startQrLogin(btn.dataset.scope || "settings", state.qrApp, btn.dataset.provider || cloudProviderChoice());
       } else if (action === "qr-retry") {
-        await startQrLogin(state.qrScope || "settings", state.qrApp);
+        await startQrLogin(state.qrScope || "settings", state.qrApp, state.qr?.provider || cloudProviderChoice());
       } else if (action === "qr-cancel") {
         stopQrPoll();
         state.qr = null;
         refreshQrSlot();
-      } else if (action === "unbind-115") {
+      } else if (action === "cloud-provider") {
+        stopQrPoll();
+        state.qr = null;
+        state.folderReqSeq += 1;
+        state.folderBrowser = null;
+        state.cloudProvider = btn.dataset.provider === "quark" ? "quark" : "p115";
+        if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ preserveDrafts: true });
+        else if (state.view === "setup") renderSetupView({ animate: false });
+      } else if (action === "unbind-115" || action === "unbind-drive") {
         btn.disabled = true;
+        const kind = btn.dataset.kind === "quark" ? "quark" : "p115";
+        const brand = driveBrandForKind(kind);
         try {
-          await api("/api/cue/115", { method: "DELETE" });
+          await api(kind === "quark" ? "/api/cue/quark" : "/api/cue/115", { method: "DELETE" });
           stopQrPoll();
           state.qr = null;
           state.folderBrowser = null;
           await loadState({ silent: true });
           state.settingsMode = state.data?.mode || "magnet";
+          if (activeDrive()?.kind === "quark") state.cloudProvider = "quark";
+          else if (!activeDrive()) state.cloudProvider = kind === "quark" ? "p115" : "quark";
           refreshLiveSurfaces();
           if (dialogEl.open) renderSettingsDialog();
           else if (state.view === "setup") renderSetupView({ animate: false });
-          showToast("已解绑 115 网盘，自动切回纯复制磁力模式");
+          showToast(
+            activeDrive()
+              ? `已解绑${brand}网盘`
+              : `已解绑${brand}网盘，自动切回纯复制磁力模式`
+          );
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
@@ -4369,7 +4545,7 @@ volumes:
             await api("/api/cue/mode", { method: "POST", body: { mode: "115", setup_done: true } });
             await loadState({ silent: true });
             refreshLiveSurfaces();
-            showToast("已切换为 115 自动入库模式");
+            showToast(`已切换为${driveBrand()}自动入库模式`);
           } else if (state.settingsMode === "magnet" && state.data?.mode !== "magnet") {
             await api("/api/cue/mode", { method: "POST", body: { mode: "magnet", setup_done: true } });
             await loadState({ silent: true });
@@ -4423,6 +4599,7 @@ volumes:
         openSettingsDialog();
         if (!state.data?.demo_mode) {
           state.settingsMode = "115";
+          state.cloudProvider = activeDrive()?.kind === "quark" ? "quark" : "p115";
           renderSettingsDialog();
         }
       } else if (action === "reopen-setup") {
@@ -4436,11 +4613,16 @@ volumes:
           contentEl.classList.remove("view-fading");
           state.view = "setup";
           state.setupMode = state.data?.has_115 ? "115" : state.data?.mode || "115";
+          state.cloudProvider = state.data?.drive?.kind === "quark" ? "quark" : "p115";
           renderSetupView({ animate: true });
         }, 200);
       } else if (action === "copy-lan-url") {
         const url = btn.dataset.url || resolveLanShortcutUrl(state.data);
-        copySyncNow(url, "已复制快捷指令接口地址，可在 iPhone 快捷指令中直接粘贴", btn);
+        copySyncNow(
+          url,
+          btn.dataset.toast || "已复制快捷指令接口地址，可在 iPhone 快捷指令中直接粘贴",
+          btn
+        );
       } else if (action === "disable-remote-access") {
         if (btn.disabled) return;
         btn.disabled = true;
@@ -4569,22 +4751,23 @@ volumes:
             const hit = (state.searchResults?.items || []).find((x) => x.id === rid);
             if (hit && task.info_hash) hit.info_hash = task.info_hash;
           }
-          // 局部原地立即变更为“正在存 115”，零滚动跳动
+          // 局部原地立即变更为“正在存 115 / 夸克”，零滚动跳动
+          const brand = driveBrand();
           if (btn.isConnected) {
             const badgeEl = document.createElement("span");
             badgeEl.className = "badge blue num";
-            badgeEl.textContent = "正在存 115";
+            badgeEl.textContent = `正在存 ${brand}`;
             btn.replaceWith(badgeEl);
           }
           await loadState({ silent: true });
           refreshLiveSurfaces();
-          showToast("已提交到 115 离线下载");
+          showToast(`已提交到${brand}离线下载`);
         } catch (err) {
           if (btn.isConnected) {
             btn.disabled = false;
             btn.textContent = oldText;
           }
-          showToast(sanitizeUserErrorMessage(err, "提交 115 失败"));
+          showToast(sanitizeUserErrorMessage(err, `提交${driveBrand()}失败`));
         }
       } else if (action === "copy-magnet") {
         const rid = btn.dataset.rid;
@@ -4772,7 +4955,7 @@ volumes:
           });
           await loadState({ silent: true });
           refreshLiveSurfaces();
-          showToast("已重新提交到 115");
+          showToast(`已重新提交到${driveBrand()}`);
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
@@ -4786,6 +4969,23 @@ volumes:
           showToast("已取消任务");
         } finally {
           if (btn.isConnected) btn.disabled = false;
+        }
+      } else if (action === "task-readd") {
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/tasks/${encodeURIComponent(btn.dataset.tid)}/readd`, { method: "POST" });
+          if (res?.state === "exists") {
+            if (btn.isConnected) btn.disabled = false;
+            showToast(res.message || "网盘中仍有该资源，无需重复添加");
+            return;
+          }
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          showToast(`已重新提交到${driveBrand()}`);
+        } catch (err) {
+          if (btn.isConnected) btn.disabled = false;
+          showToast(sanitizeUserErrorMessage(err, "重新添加失败"));
         }
       } else if (action === "task-delete") {
         if (btn.disabled) return;
@@ -5037,7 +5237,7 @@ volumes:
           await api("/api/tasks", { method: "POST", body: { resource_id: item.id } });
           await loadState({ silent: true });
           refreshLiveSurfaces();
-          showToast("已提交到 115 离线下载");
+          showToast(`已提交到${driveBrand()}离线下载`);
         } else {
           showToast("已保存到本地索引，搜片时可直接找到");
         }
@@ -5077,7 +5277,7 @@ volumes:
   document.addEventListener("change", async (e) => {
     if (e.target.id === "qr-channel-select") {
       const nextChannel = e.target.value || "alipaymini";
-      await startQrLogin(state.qrScope || "settings", nextChannel);
+      await startQrLogin(state.qrScope || "settings", nextChannel, state.qr?.provider || "p115");
       return;
     }
     if (e.target.id === "import-client-json") {
@@ -5227,6 +5427,7 @@ volumes:
       state.view = nextView;
       if (nextView === "setup") {
         state.setupMode = d.has_115 ? "115" : d.mode || "magnet";
+        state.cloudProvider = d.drive?.kind === "quark" ? "quark" : "p115";
         renderSetupView({ animate: true });
       } else {
         renderHomeView({ animate: true, choreo: "intro" });

@@ -10,7 +10,7 @@ SQLite store + encrypted connections
 Single scheduler / durable task state machine
       |
 Source adapters          Downloader adapter
-AList / JSON / import    CD2 gRPC -> user's 115
+AList / JSON / import    CD2 gRPC / native 115 & Quark offline
       |
 Public Douban watchlist -> baseline -> incremental watchlist -> search queue
 ```
@@ -34,7 +34,14 @@ are local user data; do not include them in public bug reports without review.
 
 Source adapter contract: `search(query) -> list[resource]`, `resolve(resource) -> magnet`.
 Download adapter contract: `prepare(folder)`, `submit(magnet,folder)`,
-`status(info_hash,folder)`, `media_files(folder)`, `close()`.
+`status(info_hash,folder[, remote_id])` (optional `remote_id` for task-id based
+providers such as Quark; `submit` may return `{"remote_id": ...}`), `media_files(folder)`, `close()`.
+Native cloud drives are registered in `core.DRIVE_KINDS` (`p115`, `quark`); the most
+recently QR-bound drive is stored in the `active_drive_id` setting.
+`/dav` exposes the bound Quark drive as a read-only WebDAV mount (`OPTIONS`,
+`PROPFIND`, `GET`, `HEAD` with Range proxying) for players such as VidHub/Infuse;
+LAN/Tailscale requests are trusted, and external access requires the configured
+remote access password via HTTP Basic auth (or the admin token).
 
 Keep private integrations outside the public source repository. Do not load
 arbitrary remote Python code through configuration. New public adapters need

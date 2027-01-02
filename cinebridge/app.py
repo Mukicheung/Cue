@@ -7,16 +7,21 @@ import re
 import tempfile
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import timezone
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+from xml.sax.saxutils import escape as xml_escape
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import ClientDisconnect
@@ -56,6 +61,601 @@ from .core import (
 )
 from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, Engine
 from .p115 import P115Direct, qr_image, qr_poll, qr_start
+from .quark import QuarkAuthError, QuarkDirect
+from .quark import qr_image as quark_qr_image
+from .quark import qr_poll as quark_qr_poll
+from .quark import qr_start as quark_qr_start
+
+WEBDAV_PATH = "/dav"
+DAV_READ_METHODS = ("OPTIONS", "PROPFIND", "GET", "HEAD")
+_XML_ATTR_ESCAPES = {'"': "&quot;", "'": "&apos;"}
+DAV_ROUTE_METHODS = [
+    "OPTIONS",
+    "PROPFIND",
+    "GET",
+    "HEAD",
+    "PUT",
+    "DELETE",
+    "POST",
+    "MKCOL",
+    "MOVE",
+    "COPY",
+    "LOCK",
+    "UNLOCK",
+    "PROPPATCH",
+]
+
+
+def _is_webdav_path(path: str) -> bool:
+    return path == WEBDAV_PATH or path.startswith(WEBDAV_PATH + "/")
+
+
+def _dav_href(cloud_path: str, is_dir: bool) -> str:
+    if cloud_path == "/":
+        return "/dav/"
+    href = "/dav" + quote(cloud_path, safe="/")
+    if is_dir and not href.endswith("/"):
+        href += "/"
+    return href
+
+
+def _dav_response_xml(
+    href: str, name: str, is_dir: bool, size: int, fid: str = "", mtime: float = 0.0
+) -> str:
+    safe_href = xml_escape(href, _XML_ATTR_ESCAPES)
+    safe_name = xml_escape(name or "", _XML_ATTR_ESCAPES)
+    modified = formatdate(mtime if mtime > 0 else time.time(), usegmt=True)
+    if is_dir:
+        props = (
+            f"<d:displayname>{safe_name}</d:displayname>"
+            "<d:resourcetype><d:collection/></d:resourcetype>"
+            f"<d:getlastmodified>{modified}</d:getlastmodified>"
+        )
+    else:
+        ctype = mimetypes.guess_type(name or "")[0] or "application/octet-stream"
+        etag = f'"{fid}-{int(size or 0)}"' if fid else f'"{int(size or 0)}"'
+        props = (
+            f"<d:displayname>{safe_name}</d:displayname>"
+            "<d:resourcetype/>"
+            f"<d:getcontentlength>{int(size or 0)}</d:getcontentlength>"
+            f"<d:getcontenttype>{xml_escape(ctype)}</d:getcontenttype>"
+            f"<d:getetag>{xml_escape(etag, _XML_ATTR_ESCAPES)}</d:getetag>"
+            f"<d:getlastmodified>{modified}</d:getlastmodified>"
+        )
+    return (
+        f"<d:response><d:href>{safe_href}</d:href>"
+        f"<d:propstat><d:prop>{props}</d:prop>"
+        "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+    )
+
+
+_DAV_CHUNK_SIZE = 256 * 1024
+_DAV_FIRST_SEGMENT_SIZE = 1024 * 1024
+_DAV_SEGMENT_SIZE = 4 * 1024 * 1024
+_DAV_PREFETCH_SEGMENTS = 4
+_DAV_GLOBAL_DOWNLOAD_SLOTS = 8
+_DAV_CHUNK_CACHE_BYTES = 128 * 1024 * 1024
+_DAV_CHUNK_CACHE_TTL = 300.0
+_DAV_META_CACHE_TTL = 120.0
+_DAV_LIST_CACHE_TTL = 60.0
+_DAV_SEGMENT_ATTEMPTS = 3
+_DAV_SEGMENT_MAX_SECONDS = 8.0
+_CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.IGNORECASE)
+
+
+class _DavStreamCancelled(Exception):
+    pass
+
+
+class _DavSegmentTimeout(Exception):
+    pass
+
+
+class _DavRangeNotSatisfiable(Exception):
+    pass
+
+
+def _parse_dav_range(header: str, total_size: int) -> tuple[int, int] | None:
+    raw = (header or "").strip()
+    if not raw or "=" not in raw:
+        return None
+    unit, _, spec = raw.partition("=")
+    if unit.strip().lower() != "bytes" or "," in spec:
+        return None
+    first, sep, last = spec.strip().partition("-")
+    if not sep:
+        return None
+    first, last = first.strip(), last.strip()
+    if not first:
+        if not last.isdigit():
+            return None
+        suffix = int(last)
+        if suffix <= 0 or total_size <= 0:
+            raise _DavRangeNotSatisfiable
+        return max(0, total_size - suffix), total_size - 1
+    if not first.isdigit():
+        return None
+    start = int(first)
+    if last:
+        if not last.isdigit():
+            return None
+        end = int(last)
+        if end < start:
+            return None
+    else:
+        end = total_size - 1
+    if total_size <= 0 or start >= total_size:
+        raise _DavRangeNotSatisfiable
+    return start, min(end, total_size - 1)
+
+
+def _open_dav_segment(adapter, fid: str, start: int, end: int):
+    range_header = f"bytes={start}-{end}"
+    lease, response = adapter.open_download(fid, range_header)
+    if response.status_code in (401, 403, 410, 412):
+        response.close()
+        lease.close()
+        invalidate = getattr(adapter, "invalidate_download_link", None)
+        if callable(invalidate):
+            invalidate(fid)
+        lease, response = adapter.open_download(fid, range_header)
+    try:
+        if response.status_code not in (200, 206):
+            raise ValueError("夸克分段读取失败")
+        if response.status_code == 200 and start != 0:
+            raise ValueError("夸克分段读取被拒绝")
+        if response.status_code == 206:
+            match = _CONTENT_RANGE_RE.match((response.headers.get("content-range") or "").strip())
+            if match and int(match.group(1)) != start:
+                raise ValueError("夸克分段返回范围不匹配")
+    except Exception:
+        try:
+            response.close()
+        finally:
+            lease.close()
+        raise
+    return lease, response
+
+
+def _fetch_dav_segment(adapter, fid, start, end, cancel_event, active, active_lock):
+    last_error: Exception | None = None
+    attempts = max(1, _DAV_SEGMENT_ATTEMPTS)
+    for _attempt in range(attempts):
+        lease = None
+        response = None
+        deadline = time.monotonic() + _DAV_SEGMENT_MAX_SECONDS
+        try:
+            lease, response = _open_dav_segment(adapter, fid, start, end)
+            with active_lock:
+                active.append(response)
+                if cancel_event.is_set():
+                    raise _DavStreamCancelled()
+            data = bytearray()
+            for chunk in response.iter_bytes(_DAV_CHUNK_SIZE):
+                if cancel_event.is_set():
+                    raise _DavStreamCancelled()
+                if time.monotonic() > deadline:
+                    raise _DavSegmentTimeout
+                if chunk:
+                    data.extend(chunk)
+            if len(data) != end - start + 1:
+                raise ValueError("夸克分段数据不完整")
+            return bytes(data)
+        except _DavStreamCancelled:
+            raise
+        except _DavSegmentTimeout as exc:
+            if cancel_event.is_set():
+                raise _DavStreamCancelled() from None
+            last_error = exc
+        except httpx.HTTPError as exc:
+            if cancel_event.is_set():
+                raise _DavStreamCancelled() from None
+            last_error = exc
+        finally:
+            if response is not None:
+                with active_lock:
+                    try:
+                        active.remove(response)
+                    except ValueError:
+                        pass
+                try:
+                    response.close()
+                except Exception:
+                    pass
+            if lease is not None:
+                try:
+                    lease.close()
+                except Exception:
+                    pass
+    assert last_error is not None
+    raise last_error
+
+
+def _dav_chunk_bounds(index: int, total_size: int) -> tuple[int, int]:
+    first = min(max(1, int(_DAV_FIRST_SEGMENT_SIZE)), total_size)
+    if index <= 0:
+        return 0, max(0, first - 1)
+    seg_size = max(1, int(_DAV_SEGMENT_SIZE))
+    start = first + (index - 1) * seg_size
+    end = min(total_size, start + seg_size)
+    return start, end - 1
+
+
+def _dav_chunk_count(total_size: int) -> int:
+    if total_size <= 0:
+        return 0
+    first = min(max(1, int(_DAV_FIRST_SEGMENT_SIZE)), total_size)
+    rest = total_size - first
+    if rest <= 0:
+        return 1
+    seg_size = max(1, int(_DAV_SEGMENT_SIZE))
+    return 1 + (rest + seg_size - 1) // seg_size
+
+
+def _dav_chunk_index(offset: int, total_size: int) -> int:
+    first = min(max(1, int(_DAV_FIRST_SEGMENT_SIZE)), total_size)
+    if offset < first:
+        return 0
+    seg_size = max(1, int(_DAV_SEGMENT_SIZE))
+    return 1 + (offset - first) // seg_size
+
+
+def _dav_range_segments(start: int, end: int, total_size: int) -> list[dict]:
+    if end < start or total_size <= 0:
+        return []
+    first_idx = _dav_chunk_index(start, total_size)
+    last_idx = _dav_chunk_index(end, total_size)
+    segments: list[dict] = []
+    for index in range(first_idx, last_idx + 1):
+        chunk_start, chunk_end = _dav_chunk_bounds(index, total_size)
+        if chunk_end < chunk_start:
+            continue
+        want_start = max(start, chunk_start)
+        want_end = min(end, chunk_end)
+        if want_end < want_start:
+            continue
+        segments.append(
+            {
+                "chunk_index": index,
+                "chunk_start": chunk_start,
+                "chunk_end": chunk_end,
+                "want_start": want_start,
+                "want_end": want_end,
+            }
+        )
+    return segments
+
+
+class _DavAdapterLease:
+    """Reference-counted adapter owner so disconnected streams let in-flight chunks finish."""
+
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self._lock = threading.Lock()
+        self._refs = 0
+        self._owner_released = False
+        self._closed = False
+
+    def acquire(self) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            self._refs += 1
+            return True
+
+    def release(self) -> None:
+        close = False
+        with self._lock:
+            if self._refs > 0:
+                self._refs -= 1
+            if self._owner_released and self._refs == 0 and not self._closed:
+                self._closed = True
+                close = True
+        if close:
+            try:
+                self.adapter.close()
+            except Exception:
+                pass
+
+    def release_owner(self) -> None:
+        close = False
+        with self._lock:
+            self._owner_released = True
+            if self._refs == 0 and not self._closed:
+                self._closed = True
+                close = True
+        if close:
+            try:
+                self.adapter.close()
+            except Exception:
+                pass
+
+
+class _DavChunkCacheEntry:
+    __slots__ = ("future", "expires_at", "size")
+
+    def __init__(self, future):
+        self.future = future
+        self.expires_at = 0.0
+        self.size = 0
+
+
+class _DavChunkCache:
+    """Bounded cross-request chunk cache with single-flight and a global download slot limit."""
+
+    def __init__(self):
+        self.max_bytes = max(0, int(_DAV_CHUNK_CACHE_BYTES))
+        self.ttl = max(0.0, float(_DAV_CHUNK_CACHE_TTL))
+        slots = max(1, int(_DAV_GLOBAL_DOWNLOAD_SLOTS))
+        self._executor = ThreadPoolExecutor(max_workers=slots, thread_name_prefix="cue-dav")
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple, _DavChunkCacheEntry] = OrderedDict()
+        self._total_bytes = 0
+        self._shutdown_event = threading.Event()
+        self._active: list[object] = []
+        self._active_lock = threading.Lock()
+        self._closed = False
+
+    def _drop_locked(self, key: tuple) -> None:
+        entry = self._entries.pop(key, None)
+        if entry is None:
+            return
+        fut = entry.future
+        if fut.done() and not fut.cancelled() and fut.exception() is None and entry.size:
+            self._total_bytes = max(0, self._total_bytes - entry.size)
+
+    def _lookup_locked(self, key: tuple, now: float):
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        fut = entry.future
+        if not fut.done():
+            self._entries.move_to_end(key)
+            return fut
+        if fut.cancelled():
+            self._drop_locked(key)
+            return None
+        if fut.exception() is not None:
+            self._drop_locked(key)
+            return None
+        if entry.expires_at > now or entry.expires_at == 0.0:
+            self._entries.move_to_end(key)
+            return fut
+        self._drop_locked(key)
+        return None
+
+    def _evict_locked(self, now: float) -> None:
+        for key, entry in list(self._entries.items()):
+            fut = entry.future
+            if not fut.done():
+                continue
+            if fut.cancelled() or fut.exception() is not None:
+                self._drop_locked(key)
+            elif entry.expires_at and entry.expires_at <= now:
+                self._drop_locked(key)
+        while self._total_bytes > self.max_bytes:
+            victim = None
+            for key, entry in self._entries.items():
+                if entry.future.done():
+                    victim = key
+                    break
+            if victim is None:
+                break
+            self._drop_locked(victim)
+
+    def _finalize(self, key: tuple, entry: _DavChunkCacheEntry, future) -> None:
+        try:
+            size = len(future.result())
+        except BaseException:
+            size = -1
+        with self._lock:
+            if self._entries.get(key) is not entry:
+                return
+            if size < 0:
+                self._entries.pop(key, None)
+                return
+            entry.size = size
+            entry.expires_at = time.monotonic() + self.ttl
+            self._total_bytes += size
+            self._entries.move_to_end(key)
+            self._evict_locked(time.monotonic())
+
+    def _run_loader(self, loader):
+        if self._shutdown_event.is_set():
+            raise _DavStreamCancelled()
+        return loader()
+
+    def peek_existing(self, key: tuple):
+        with self._lock:
+            return self._lookup_locked(key, time.monotonic())
+
+    def get_or_schedule(self, key: tuple, loader):
+        now = time.monotonic()
+        with self._lock:
+            if self._closed:
+                raise _DavStreamCancelled()
+            fut = self._lookup_locked(key, now)
+            if fut is not None:
+                return fut
+            fut = self._executor.submit(self._run_loader, loader)
+            entry = _DavChunkCacheEntry(fut)
+            self._entries[key] = entry
+            self._entries.move_to_end(key)
+        fut.add_done_callback(lambda f, k=key, e=entry: self._finalize(k, e, f))
+        return fut
+
+    def fetch_segment(self, adapter, fid: str, start: int, end: int) -> bytes:
+        return _fetch_dav_segment(
+            adapter,
+            fid,
+            start,
+            end,
+            self._shutdown_event,
+            self._active,
+            self._active_lock,
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._shutdown_event.set()
+            self._entries.clear()
+            self._total_bytes = 0
+        with self._active_lock:
+            active = list(self._active)
+        for response in active:
+            try:
+                response.close()
+            except Exception:
+                pass
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+
+class _DavSegmentPrefetcher:
+    def __init__(self, lease: _DavAdapterLease, cache: _DavChunkCache, conn_id: str, fid: str, total_size: int, start: int, end: int):
+        self.lease = lease
+        self.cache = cache
+        self.conn_id = conn_id
+        self.fid = fid
+        self.total_size = total_size
+        self.start = start
+        self.end = end
+        self.ahead = max(1, int(_DAV_PREFETCH_SEGMENTS))
+        segments = _dav_range_segments(start, end, total_size)
+        self.deliver_count = len(segments)
+        # Read-ahead beyond a bounded Range request keeps enough CDN requests in flight
+        # when players (VidHub/Infuse) ask for small chunks and reconnect frequently.
+        if segments and (end - start + 1) >= int(_DAV_FIRST_SEGMENT_SIZE) and end < total_size - 1:
+            last_index = segments[-1]["chunk_index"]
+            total_chunks = _dav_chunk_count(total_size)
+            for index in range(last_index + 1, min(total_chunks, last_index + 1 + self.ahead)):
+                chunk_start, chunk_end = _dav_chunk_bounds(index, total_size)
+                if chunk_end < chunk_start:
+                    continue
+                segments.append(
+                    {
+                        "chunk_index": index,
+                        "chunk_start": chunk_start,
+                        "chunk_end": chunk_end,
+                        "want_start": chunk_start,
+                        "want_end": chunk_end,
+                    }
+                )
+        self.segments = segments
+        self.segment_count = len(segments)
+        self.pending: dict[int, tuple] = {}
+        self.closed = False
+
+    def _full_key(self, segment: dict) -> tuple:
+        return (self.conn_id, self.fid, self.total_size, segment["chunk_index"])
+
+    def schedule(self, index: int) -> None:
+        if self.closed or index < 0 or index >= self.segment_count or index in self.pending:
+            return
+        segment = self.segments[index]
+        chunk_start = segment["chunk_start"]
+        chunk_end = segment["chunk_end"]
+        want_start = segment["want_start"]
+        want_end = segment["want_end"]
+        full_key = self._full_key(segment)
+        existing = None
+        if want_end >= chunk_end:
+            fetch_start, fetch_end = chunk_start, chunk_end
+        else:
+            existing = self.cache.peek_existing(full_key)
+            if existing is not None:
+                fetch_start, fetch_end = chunk_start, chunk_end
+            else:
+                fetch_start, fetch_end = want_start, want_end
+        if not self.lease.acquire():
+            return
+        released = False
+        release_lock = threading.Lock()
+
+        def release_once() -> None:
+            nonlocal released
+            with release_lock:
+                if released:
+                    return
+                released = True
+            self.lease.release()
+
+        if existing is not None:
+            fut = existing
+        else:
+            key = full_key if (fetch_start, fetch_end) == (chunk_start, chunk_end) else (
+                *full_key,
+                fetch_start,
+                fetch_end,
+            )
+            adapter = self.lease.adapter
+            fetch_segment = self.cache.fetch_segment
+            fid = self.fid
+
+            def loader(a=adapter, fs=fetch_start, fe=fetch_end):
+                return fetch_segment(a, fid, fs, fe)
+
+            try:
+                fut = self.cache.get_or_schedule(key, loader)
+            except Exception:
+                release_once()
+                raise
+        fut.add_done_callback(lambda _f: release_once())
+        self.pending[index] = (fut, fetch_start, want_start, want_end, release_once)
+
+    def prefetch_initial(self) -> None:
+        for index in range(min(self.segment_count, self.ahead)):
+            self.schedule(index)
+
+    def result(self, index: int) -> bytes:
+        if index not in self.pending:
+            self.schedule(index)
+        fut, fetch_start, want_start, want_end, release_once = self.pending.pop(index)
+        try:
+            raw = fut.result()
+        finally:
+            release_once()
+        if not self.closed:
+            self.schedule(index + self.ahead)
+        offset = want_start - fetch_start
+        length = want_end - want_start + 1
+        if offset == 0 and len(raw) == length:
+            return raw
+        return raw[offset : offset + length]
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.pending.clear()
+        self.lease.release_owner()
+
+
+def _dav_stream_chunks(prefetcher: _DavSegmentPrefetcher, first_data: bytes):
+    try:
+        for offset in range(0, len(first_data), _DAV_CHUNK_SIZE):
+            yield first_data[offset : offset + _DAV_CHUNK_SIZE]
+        for index in range(1, prefetcher.deliver_count):
+            data = prefetcher.result(index)
+            for offset in range(0, len(data), _DAV_CHUNK_SIZE):
+                yield data[offset : offset + _DAV_CHUNK_SIZE]
+    finally:
+        prefetcher.close()
+
+
+def _drive_adapter(connection: dict):
+    kind = connection["kind"]
+    if kind == "p115":
+        return P115Direct(connection["config"])
+    if kind == "quark":
+        return QuarkDirect(connection["config"])
+    return CD2(connection["config"])
+
+
+def _drive_label(kind: str) -> str:
+    return {"p115": " 115", "quark": "夸克"}.get(kind, "网盘")
 
 
 class DemoModeBlocked(Exception):
@@ -404,7 +1004,7 @@ class Model(BaseModel):
 class Connection(Model):
     id: str | None = None
     name: str = Field(min_length=1, max_length=100)
-    kind: Literal["alist", "json", "cd2", "gateway", "p115"]
+    kind: Literal["alist", "json", "cd2", "gateway", "p115", "quark"]
     config: dict[str, str]
     enabled: bool = True
 
@@ -428,6 +1028,11 @@ class QrPollBody(Model):
     time: int = 0
     sign: str = ""
     app: str = "alipaymini"
+    root: str = "/Cue影音"
+
+
+class QuarkQrPollBody(Model):
+    token: str = Field(min_length=8, max_length=128)
     root: str = "/Cue影音"
 
 
@@ -545,6 +1150,7 @@ def create_app(
         default_gw = ""
 
     engine = Engine(store, default_gateway=default_gw)
+    webdav_chunk_cache = _DavChunkCache()
 
     def _guard_demo():
         if is_demo:
@@ -561,6 +1167,7 @@ def create_app(
             thread = threading.Thread(target=engine.run, daemon=True, name="cinebridge-worker")
             thread.start()
         yield
+        webdav_chunk_cache.close()
         engine.stop()
         if thread:
             thread.join(timeout=3)
@@ -571,6 +1178,7 @@ def create_app(
         title="Cue", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
     app.state.store, app.state.engine = store, engine
+    app.state.webdav_chunk_cache = webdav_chunk_cache
     auth_guard_lock = threading.Lock()
     auth_failures: dict[str, dict[str, float | int]] = {}
     app.state.auth_failures = auth_failures
@@ -669,6 +1277,23 @@ def create_app(
     def _has_valid_remote_cookie(request: Request) -> bool:
         raw_cookie = (request.cookies.get(REMOTE_COOKIE_NAME) or "").strip()
         return bool(raw_cookie) and store.verify_remote_session(raw_cookie)
+
+    def _has_valid_webdav_basic(request: Request) -> bool:
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        if not auth_hdr.lower().startswith("basic "):
+            return False
+        try:
+            decoded = base64.b64decode(auth_hdr[6:].strip(), validate=True).decode("utf-8")
+        except Exception:
+            return False
+        _, sep, password = decoded.partition(":")
+        if not sep or not password:
+            return False
+        if store.has_remote_password() and store.check_remote_password(password):
+            return True
+        return bool(
+            store.token and hmac.compare_digest(password.encode("utf-8"), store.token.encode("utf-8"))
+        )
 
     def _extract_shortcut_password(request: Request) -> str:
         q_key = (request.query_params.get("key") or "").strip()
@@ -922,9 +1547,48 @@ def create_app(
                     if response is None:
                         request._body = b"".join(chunks)
 
+            is_webdav = _is_webdav_path(req_path)
+            if response is None and is_webdav:
+                if is_demo:
+                    response = Response(
+                        "演示模式不提供 WebDAV 挂载",
+                        status_code=403,
+                        media_type="text/plain; charset=utf-8",
+                    )
+                elif is_external_request(request) and not (
+                    _has_valid_admin_token(request)
+                    or _has_valid_remote_cookie(request)
+                    or _has_valid_webdav_basic(request)
+                ):
+                    if not store.has_remote_password():
+                        response = Response(
+                            "外网访问未开启，请先在局域网设置页设置个人访问密码",
+                            status_code=403,
+                            media_type="text/plain; charset=utf-8",
+                        )
+                    else:
+                        ip_key = _auth_client_key(request)
+                        if _auth_is_locked(ip_key):
+                            response = Response(
+                                "密码错误次数过多，请 1 分钟后再试",
+                                status_code=429,
+                                media_type="text/plain; charset=utf-8",
+                            )
+                        else:
+                            auth_hdr = (request.headers.get("authorization") or "").strip().lower()
+                            if auth_hdr.startswith("basic "):
+                                _auth_record_failure(ip_key)
+                            response = Response(
+                                "需要 Cue 访问密码",
+                                status_code=401,
+                                media_type="text/plain; charset=utf-8",
+                                headers={"WWW-Authenticate": 'Basic realm="Cue WebDAV", charset="UTF-8"'},
+                            )
+
             if (
                 response is None
                 and not is_demo
+                and not is_webdav
                 and req_path not in ("/healthz", "/api/auth/login", "/api/auth/logout", "/static/auth.js", "/static/icon.svg")
                 and is_external_request(request)
                 and not _has_valid_admin_token(request)
@@ -1075,9 +1739,9 @@ def create_app(
         _guard_demo()
         payload = body.model_dump(exclude_none=True)
         cfg = dict(payload.get("config", {}))
-        if body.kind == "p115":
+        if body.kind in ("p115", "quark"):
             if set(cfg) - {"cookie", "root", "account", "uid"}:
-                raise ValueError("不支持的 115 配置字段")
+                raise ValueError("不支持的网盘配置字段")
             cfg["root"] = normalize_cloud_path(cfg.get("root"), default="/Cue影音")
         else:
             if set(cfg) - {"url", "token", "root", "strip_prefix", "username", "password"}:
@@ -1105,11 +1769,12 @@ def create_app(
             raise ValueError("连接不存在或凭据已损坏，请重新保存配置")
         adapter = None
         try:
-            if c["kind"] == "p115":
-                adapter = P115Direct(c["config"])
+            if c["kind"] in ("p115", "quark"):
+                adapter = _drive_adapter(c)
                 info = adapter.user_info()
                 rem = f"，剩余空间 {info['space_remain']}" if info.get("space_remain") else ""
-                return {"ok": True, "message": f"已连上 115（{info['account']}）{rem}"}
+                brand = _drive_label(c["kind"])
+                return {"ok": True, "message": f"已连上{brand}（{info['account']}）{rem}"}
             if c["kind"] == "cd2":
                 adapter = CD2(c["config"])
                 entries = adapter.ls(c["config"].get("root", "/"))
@@ -1187,6 +1852,52 @@ def create_app(
             store.delete_task(tid)
         return {"ok": True}
 
+    @app.post("/api/tasks/{tid}/readd")
+    def task_readd(tid: str):
+        _guard_demo()
+        task = store.task(tid)
+        if not task:
+            raise ValueError("任务不存在")
+        if task["status"] == "completed":
+            connection = store.connection(task["downloader_id"], private=True)
+            if not connection or connection["kind"] not in DRIVE_KINDS or not connection.get("enabled"):
+                raise ValueError("任务关联的网盘连接不可用，请先重新绑定网盘")
+            remote = _drive_adapter(connection)
+            try:
+                checker = getattr(remote, "media_files_strict", None)
+                if not callable(checker):
+                    raise ValueError("当前网盘暂不支持自动核对，请先在任务列表移除记录后重新添加")
+                try:
+                    current = checker(task.get("folder") or "")
+                except QuarkAuthError:
+                    raise
+                except Exception:
+                    raise ValueError("暂时无法核对网盘文件，请稍后重试") from None
+            finally:
+                close = getattr(remote, "close", None)
+                if callable(close):
+                    close()
+            expected = {str(f) for f in (task.get("files") or []) if f}
+            if current and (not expected or expected <= set(current)):
+                return {"ok": True, "state": "exists", "task": task, "message": "网盘中仍有该资源"}
+        with engine.lock:
+            latest = store.task(tid)
+            if not latest:
+                raise ValueError("任务不存在")
+            if latest["status"] not in ("completed", "failed", "cancelled"):
+                raise ValueError("任务正在处理中，请稍候")
+            store.update_task(
+                tid,
+                status="queued",
+                progress=0,
+                files=[],
+                remote_id="",
+                message="已安排重新添加",
+            )
+            updated = store.task(tid)
+        engine.wake()
+        return {"ok": True, "state": "requeued", "task": updated, "message": "已安排重新添加"}
+
     @app.post("/api/tasks/{tid}/{action}")
     def task_action(tid: str, action: Literal["cancel", "retry"], body: RetryOptions | None = None):
         _guard_demo()
@@ -1196,18 +1907,24 @@ def create_app(
             if not task:
                 raise ValueError("任务不存在")
             if action == "retry" and task["status"] in ("failed", "cancelled"):
-                store.update_task(tid, status="queued", progress=0, message="已安排重新提交")
+                store.update_task(tid, status="queued", progress=0, message="已安排重新提交", remote_id="")
                 woke = True
             elif (
                 action == "retry" and task["status"] == "needs_review" and body and body.confirm_not_submitted
             ):
-                store.update_task(tid, status="queued", progress=0, message="用户已核对远端无此任务，安排重新提交")
+                store.update_task(
+                    tid,
+                    status="queued",
+                    progress=0,
+                    message="用户已核对远端无此任务，安排重新提交",
+                    remote_id="",
+                )
                 woke = True
             elif action == "cancel" and task["status"] == "queued":
                 store.update_task(tid, status="cancelled", message="已取消本地待提交任务")
                 store.release_watchlist_task(tid)
             else:
-                raise ValueError("当前状态不允许此操作；已提交任务请在 115 网盘或下载端中处理")
+                raise ValueError("当前状态不允许此操作；已提交任务请在网盘或下载端中处理")
             updated = store.task(tid)
         if woke:
             engine.wake()
@@ -1222,12 +1939,12 @@ def create_app(
         _guard_demo()
         c = store.connection(connection_id, private=True)
         if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
-            raise ValueError("请先连接 115 网盘")
+            raise ValueError("请先连接 115 或夸克网盘")
         root = posixpath.normpath(c["config"].get("root", "/"))
         requested = posixpath.normpath(path or root)
         if requested != root and not requested.startswith(root.rstrip("/") + "/"):
             raise ValueError("只能浏览已配置的片库目录")
-        adapter = P115Direct(c["config"]) if c["kind"] == "p115" else CD2(c["config"])
+        adapter = _drive_adapter(c)
         try:
             items = adapter.ls(requested)
             items = sorted(items, key=lambda f: (not f["is_dir"], f["name"].casefold()))
@@ -1238,7 +1955,7 @@ def create_app(
                 "items": items,
             }
         except Exception:
-            raise ValueError("片库暂时无法读取，请检查 115 连接") from None
+            raise ValueError("片库暂时无法读取，请检查网盘连接") from None
         finally:
             adapter.close()
 
@@ -1253,7 +1970,7 @@ def create_app(
             if body.auto_download:
                 c = store.connection(body.downloader_id)
                 if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
-                    raise ValueError("自动下载需要已启用的 115 连接")
+                    raise ValueError("自动下载需要已启用的网盘连接")
             if body.id:
                 old = store.subscription(body.id)
                 if not old:
@@ -1412,10 +2129,87 @@ def create_app(
             return final_resp or JSONResponse({"detail": "海报暂时无法获取"}, status_code=502)
 
     def _active_drive(conns_list=None):
-        all_conns = conns_list if conns_list is not None else store.connections()
-        conns = [c for c in all_conns if c["kind"] in DRIVE_KINDS and c["enabled"]]
-        p115s = [c for c in conns if c["kind"] == "p115"]
-        return p115s[0] if p115s else (conns[0] if conns else None)
+        return store.active_drive(conns_list)
+
+    def _find_webdav_connection():
+        conns = store.connections()
+        ordered: list[str] = []
+        drive = _active_drive(conns)
+        if drive and drive.get("kind") == "quark":
+            ordered.append(drive["id"])
+        for c in conns:
+            if c["kind"] == "quark" and c["id"] not in ordered:
+                ordered.append(c["id"])
+        for cid in ordered:
+            full = store.connection(cid, private=True)
+            if full and full.get("enabled") and not full.get("broken"):
+                return full
+        return None
+
+    webdav_cache_lock = threading.Lock()
+    webdav_meta_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+    webdav_list_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+
+    def _remember_webdav_children_locked(conn_id: str, children: list[dict], now: float) -> None:
+        for child in children:
+            path = str(child.get("path") or "")
+            if not path:
+                continue
+            meta_key = (conn_id, path)
+            if meta_key not in webdav_meta_cache and len(webdav_meta_cache) >= 2048:
+                for cache_key, (expiry, _) in list(webdav_meta_cache.items()):
+                    if expiry <= now:
+                        webdav_meta_cache.pop(cache_key, None)
+                if len(webdav_meta_cache) >= 2048:
+                    webdav_meta_cache.pop(next(iter(webdav_meta_cache)), None)
+            webdav_meta_cache[meta_key] = (now + _DAV_META_CACHE_TTL, dict(child))
+
+    def _webdav_stat_cached(conn_id: str, cloud_path: str, adapter) -> dict:
+        key = (conn_id, cloud_path)
+        now = time.time()
+        with webdav_cache_lock:
+            entry = webdav_meta_cache.get(key)
+            if entry and entry[0] > now:
+                return dict(entry[1])
+        try:
+            item = adapter.stat(cloud_path)
+        except QuarkAuthError:
+            raise
+        except ValueError:
+            with webdav_cache_lock:
+                webdav_meta_cache.pop(key, None)
+                webdav_list_cache.pop(key, None)
+            raise
+        with webdav_cache_lock:
+            if len(webdav_meta_cache) > 2048:
+                for cache_key, (expiry, _) in list(webdav_meta_cache.items()):
+                    if expiry <= now:
+                        webdav_meta_cache.pop(cache_key, None)
+            webdav_meta_cache[key] = (now + _DAV_META_CACHE_TTL, dict(item))
+        return item
+
+    def _webdav_children_cached(conn_id: str, cloud_path: str, adapter) -> list[dict]:
+        key = (conn_id, cloud_path)
+        now = time.time()
+        with webdav_cache_lock:
+            entry = webdav_list_cache.get(key)
+            if entry and entry[0] > now:
+                children = [dict(child) for child in entry[1]]
+                _remember_webdav_children_locked(conn_id, children, now)
+                return children
+        try:
+            children = adapter.ls(cloud_path)
+        except QuarkAuthError:
+            raise
+        except ValueError:
+            with webdav_cache_lock:
+                webdav_list_cache.pop(key, None)
+            return []
+        children = [dict(child) for child in children]
+        with webdav_cache_lock:
+            webdav_list_cache[key] = (now + _DAV_LIST_CACHE_TTL, [dict(child) for child in children])
+            _remember_webdav_children_locked(conn_id, children, now)
+        return children
 
     shortcut_file = Path(__file__).parent / "shortcuts" / "cue.shortcut"
     lan_ip_cache: dict[str, object] = {"ts": 0.0, "ip": ""}
@@ -1492,6 +2286,10 @@ def create_app(
                 "mode": "magnet",
                 "setup_done": True,
                 "has_115": False,
+                "has_quark": False,
+                "drive_kind": "",
+                "has_webdav": False,
+                "webdav_url": "",
                 "has_source": has_source,
                 "drive": None,
                 "sources": [],
@@ -1504,6 +2302,8 @@ def create_app(
         conns = store.connections()
         sources = [c for c in conns if c["kind"] not in DRIVE_KINDS and c["enabled"]]
         drive = _active_drive(conns)
+        lan_url = _compute_lan_url(request)
+        has_webdav = any(c["kind"] == "quark" and c.get("enabled") for c in conns)
         subs = store.subscriptions()
         mode = store.get_setting("mode", "")
         if not mode:
@@ -1520,13 +2320,17 @@ def create_app(
             "demo_mode": False,
             "csrf_token": store.sign_csrf_token(),
             "shortcut_available": has_shortcut,
-            "lan_url": _compute_lan_url(request),
+            "lan_url": lan_url,
             "remote_password_enabled": store.has_remote_password(),
             "is_external_request": _is_external,
             "webhook": store.webhook_settings(private=False),
             "mode": mode or ("115" if drive else "magnet"),
             "setup_done": setup_done,
             "has_115": bool(drive),
+            "has_quark": bool(drive and drive["kind"] == "quark"),
+            "drive_kind": drive["kind"] if drive else "",
+            "has_webdav": has_webdav,
+            "webdav_url": f"{lan_url}/dav" if (has_webdav and lan_url) else "",
             "has_source": has_source,
             "drive": drive,
             "sources": sources,
@@ -1702,14 +2506,21 @@ def create_app(
                 store.delete_subscription(old["id"])
         return {"ok": True}
 
-    @app.delete("/api/cue/115")
-    def cue_unbind_115(request: Request):
+    def _unbind_drive_and_return_state(kind: str, request: Request):
         _guard_demo()
         with engine.lock:
-            store.unbind_p115()
+            store.unbind_drive(kind)
             if not _active_drive():
                 store.set_setting("mode", "magnet")
         return cue_state(request)
+
+    @app.delete("/api/cue/115")
+    def cue_unbind_115(request: Request):
+        return _unbind_drive_and_return_state("p115", request)
+
+    @app.delete("/api/cue/quark")
+    def cue_unbind_quark(request: Request):
+        return _unbind_drive_and_return_state("quark", request)
 
     @app.post("/api/115/qr/start")
     def api_115_qr_start(body: QrStartBody | None = None):
@@ -1751,6 +2562,59 @@ def create_app(
             )
             store.set_setting("mode", "115")
             store.set_setting("setup_done", "1")
+            store.set_active_drive(cid)
+            subs = store.subscriptions()
+            has_sub = bool(subs)
+            for old_sub in subs:
+                sub = dict(old_sub)
+                sub["auto_download"] = True
+                sub["downloader_id"] = cid
+                store.save_subscription(sub)
+        if has_sub:
+            engine.promote_ready_magnets_to_drive(cid)
+            engine.trigger_search_async()
+        return {"state": "confirmed", "account": res["account"], "connection": conn}
+
+    @app.post("/api/quark/qr/start")
+    def api_quark_qr_start():
+        _guard_demo()
+        tok = quark_qr_start()
+        tok["image_url"] = f"/api/quark/qr/image?token={tok['token']}"
+        return tok
+
+    @app.get("/api/quark/qr/image")
+    def api_quark_qr_image(token: str):
+        _guard_demo()
+        svg = quark_qr_image(token)
+        return Response(content=svg, media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/quark/qr/poll")
+    def api_quark_qr_poll(body: QuarkQrPollBody):
+        _guard_demo()
+        res = quark_qr_poll(body.token)
+        if res.get("state") != "confirmed":
+            return res
+        root = normalize_cloud_path(body.root, default="/Cue影音")
+        with engine.lock:
+            existing = [c for c in store.connections() if c["kind"] == "quark"]
+            cid = existing[0]["id"] if existing else "quark-direct"
+            conn = store.save_connection(
+                {
+                    "id": cid,
+                    "name": f"夸克 · {res['account']}",
+                    "kind": "quark",
+                    "config": {
+                        "cookie": res["cookie"],
+                        "account": res["account"],
+                        "uid": res["user_id"],
+                        "root": root,
+                    },
+                    "enabled": True,
+                }
+            )
+            store.set_setting("mode", "115")
+            store.set_setting("setup_done", "1")
+            store.set_active_drive(cid)
             subs = store.subscriptions()
             has_sub = bool(subs)
             for old_sub in subs:
@@ -1768,11 +2632,12 @@ def create_app(
         _guard_demo()
         drive = _active_drive()
         if not drive:
-            raise ValueError("尚未绑定 115 网盘")
+            raise ValueError("尚未绑定 115 或夸克网盘")
         full = store.connection(drive["id"], private=True)
+        if not full or full.get("broken"):
+            raise ValueError("网盘连接无效，请重新扫码绑定")
         norm_path = normalize_cloud_path(path, default="/")
-        is_p115 = full["kind"] == "p115"
-        adapter = P115Direct(full["config"]) if is_p115 else CD2(full["config"])
+        adapter = _drive_adapter(full)
         try:
             raw_items = (
                 adapter.ls_dirs(norm_path) if hasattr(adapter, "ls_dirs") else adapter.ls(norm_path)
@@ -1788,13 +2653,13 @@ def create_app(
         _guard_demo()
         drive = _active_drive()
         if not drive:
-            raise ValueError("尚未绑定 115 网盘")
+            raise ValueError("尚未绑定 115 或夸克网盘")
         root = normalize_cloud_path(body.root, default="/Cue影音")
         full = store.connection(drive["id"], private=True)
         if not full or full.get("broken"):
-            raise ValueError("115 连接无效，请重新扫码绑定")
+            raise ValueError("网盘连接无效，请重新扫码绑定")
         if body.create:
-            adapter = P115Direct(full["config"]) if full["kind"] == "p115" else CD2(full["config"])
+            adapter = _drive_adapter(full)
             try:
                 adapter.prepare(root)
             finally:
@@ -1802,11 +2667,211 @@ def create_app(
         with engine.lock:
             latest = store.connection(drive["id"], private=True)
             if not latest or latest.get("broken"):
-                raise ValueError("115 连接已解绑或变更，请重新保存")
+                raise ValueError("网盘连接已解绑或变更，请重新保存")
             cfg = dict(latest["config"], root=root)
             return store.save_connection(
                 {"id": latest["id"], "name": latest["name"], "kind": latest["kind"], "config": cfg, "enabled": True}
             )
+
+    @app.api_route("/dav", methods=DAV_ROUTE_METHODS)
+    @app.api_route("/dav/{subpath:path}", methods=DAV_ROUTE_METHODS)
+    def webdav_endpoint(request: Request):
+        if is_demo:
+            return Response("演示模式不提供 WebDAV 挂载", status_code=403, media_type="text/plain; charset=utf-8")
+        method = request.method.upper()
+        dav_headers = {
+            "DAV": "1",
+            "Allow": ", ".join(DAV_READ_METHODS),
+            "Accept-Ranges": "bytes",
+            "MS-Author-Via": "DAV",
+        }
+        if method == "OPTIONS":
+            return Response(status_code=200, headers=dav_headers)
+        if method not in DAV_READ_METHODS:
+            return Response(
+                "WebDAV 为只读挂载，不支持此操作",
+                status_code=405,
+                headers=dav_headers,
+                media_type="text/plain; charset=utf-8",
+            )
+        raw_sub = str(request.path_params.get("subpath") or "").strip("/")
+        try:
+            cloud_path = normalize_cloud_path("/" + raw_sub, default="/") if raw_sub else "/"
+        except ValueError:
+            return Response("路径无效", status_code=400, media_type="text/plain; charset=utf-8")
+        full = _find_webdav_connection()
+        if not full:
+            return Response(
+                "尚未绑定可用的夸克网盘，请先在 Cue 中扫码绑定",
+                status_code=503,
+                media_type="text/plain; charset=utf-8",
+            )
+        adapter = None
+        lease = None
+        conn_id = str(full.get("id") or "")
+        try:
+            adapter = _drive_adapter(full)
+            lease = _DavAdapterLease(adapter)
+            adapter = None
+            try:
+                item = _webdav_stat_cached(conn_id, cloud_path, lease.adapter)
+            except QuarkAuthError:
+                raise
+            except ValueError as exc:
+                if "找不到" in str(exc):
+                    return Response(
+                        "文件或目录不存在", status_code=404, media_type="text/plain; charset=utf-8"
+                    )
+                raise
+            if method == "PROPFIND":
+                depth = (request.headers.get("depth") or "1").strip().lower()
+                if depth not in ("0", "1"):
+                    depth = "1"
+                responses_xml = [
+                    _dav_response_xml(
+                        _dav_href(item["path"], bool(item["is_dir"])),
+                        item.get("name") or "",
+                        bool(item["is_dir"]),
+                        item.get("size") or 0,
+                        str(item.get("fid") or ""),
+                        float(item.get("mtime") or 0.0),
+                    )
+                ]
+                if item["is_dir"] and depth != "0":
+                    children = _webdav_children_cached(conn_id, cloud_path, lease.adapter)
+                    for child in children:
+                        responses_xml.append(
+                            _dav_response_xml(
+                                _dav_href(child["path"], bool(child.get("is_dir"))),
+                                child.get("name") or "",
+                                bool(child.get("is_dir")),
+                                child.get("size") or 0,
+                                str(child.get("fid") or ""),
+                                float(child.get("mtime") or 0.0),
+                            )
+                        )
+                body = (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<d:multistatus xmlns:d="DAV:">'
+                    + "".join(responses_xml)
+                    + "</d:multistatus>"
+                )
+                return Response(
+                    content=body.encode("utf-8"),
+                    status_code=207,
+                    media_type='application/xml; charset="utf-8"',
+                    headers={"DAV": "1"},
+                )
+            if item["is_dir"]:
+                return Response(
+                    "目录不支持直接下载",
+                    status_code=405,
+                    headers=dav_headers,
+                    media_type="text/plain; charset=utf-8",
+                )
+            fid = str(item.get("fid") or "")
+            if not fid:
+                return Response("文件编号缺失", status_code=502, media_type="text/plain; charset=utf-8")
+            total_size = int(item.get("size") or 0)
+            mtime = float(item.get("mtime") or 0.0)
+            etag = f'"{fid}-{total_size}"'
+            last_modified = formatdate(mtime if mtime > 0 else time.time(), usegmt=True)
+            range_hdr = (request.headers.get("range") or "").strip()
+            if method in ("GET", "HEAD") and not range_hdr:
+                not_modified = False
+                inm = (request.headers.get("if-none-match") or "").strip()
+                if inm:
+                    tags = {part.strip().removeprefix("W/") for part in inm.split(",") if part.strip()}
+                    not_modified = "*" in tags or etag in tags
+                else:
+                    ims = (request.headers.get("if-modified-since") or "").strip()
+                    if ims and mtime > 0:
+                        try:
+                            parsed_dt = parsedate_to_datetime(ims)
+                            if parsed_dt is not None:
+                                if parsed_dt.tzinfo is None:
+                                    parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                                not_modified = int(mtime) <= int(parsed_dt.timestamp())
+                        except (TypeError, ValueError, OverflowError):
+                            not_modified = False
+                if not_modified:
+                    return Response(
+                        status_code=304,
+                        headers={"ETag": etag, "Last-Modified": last_modified, "DAV": "1"},
+                    )
+            try:
+                parsed_range = _parse_dav_range(range_hdr, total_size) if range_hdr else None
+            except _DavRangeNotSatisfiable:
+                return Response(
+                    status_code=416,
+                    headers={
+                        **dav_headers,
+                        "Content-Range": f"bytes */{max(0, total_size)}",
+                        "Content-Length": "0",
+                    },
+                    media_type="text/plain; charset=utf-8",
+                )
+            if parsed_range is None:
+                status_code = 200
+                start, end = 0, total_size - 1
+            else:
+                status_code = 206
+                start, end = parsed_range
+            ctype = mimetypes.guess_type(item.get("name") or "")[0] or "application/octet-stream"
+            out_headers = {
+                "Content-Type": ctype,
+                "Accept-Ranges": "bytes",
+                "DAV": "1",
+                "ETag": etag,
+                "Last-Modified": last_modified,
+            }
+            if total_size > 0:
+                out_headers["Content-Length"] = str(end - start + 1)
+                if status_code == 206:
+                    out_headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
+            else:
+                out_headers["Content-Length"] = "0"
+            if method == "HEAD":
+                return Response(status_code=status_code, headers=out_headers)
+            if total_size <= 0:
+                return Response(status_code=200, headers=out_headers)
+            prefetcher = _DavSegmentPrefetcher(
+                lease, webdav_chunk_cache, conn_id, fid, total_size, start, end
+            )
+            lease = None
+            try:
+                prefetcher.prefetch_initial()
+                first_data = prefetcher.result(0)
+            except Exception:
+                prefetcher.close()
+                raise
+            if prefetcher.deliver_count == 1:
+                prefetcher.close()
+                return Response(content=first_data, status_code=status_code, headers=out_headers)
+            stream_response = StreamingResponse(
+                _dav_stream_chunks(prefetcher, first_data),
+                status_code=status_code,
+                headers=out_headers,
+            )
+            prefetcher = None
+            return stream_response
+        except QuarkAuthError:
+            return Response(
+                "夸克网盘登录态已过期，请在 Cue 中重新扫码绑定",
+                status_code=401,
+                media_type="text/plain; charset=utf-8",
+            )
+        except ValueError as exc:
+            return Response(
+                str(exc) or "WebDAV 请求失败", status_code=502, media_type="text/plain; charset=utf-8"
+            )
+        except Exception:
+            return Response(
+                "夸克网盘请求失败，请稍后重试", status_code=502, media_type="text/plain; charset=utf-8"
+            )
+        finally:
+            if lease is not None:
+                lease.release_owner()
 
     @app.post("/api/cue/shortcut")
     async def api_cue_shortcut(request: Request, format: str = "json"):
@@ -1904,12 +2969,13 @@ def create_app(
             mode = "magnet" if is_demo else (saved_mode or ("115" if drive else "magnet"))
 
             if not is_demo and auto_enq and mode == "115" and drive:
+                brand = _drive_label(drive["kind"])
                 try:
                     task = engine.enqueue_resource(chosen["id"], drive["id"])
                     engine.wake()
                 except Exception as exc:
-                    return _err_out(str(exc) if is_safe_user_error(exc) else "提交 115 离线任务失败")
-                msg = f"已自动入库 115：《{clean_title}》（{res_label}）"
+                    return _err_out(str(exc) if is_safe_user_error(exc) else f"提交{brand}离线任务失败")
+                msg = f"已自动入库{brand}：《{clean_title}》（{res_label}）"
                 if as_text:
                     return Response(msg, media_type="text/plain; charset=utf-8")
                 return {
@@ -2006,7 +3072,10 @@ def create_app(
             "connections": [
                 {
                     "kind": c["kind"],
-                    "name": "115 网盘" if c["kind"] == "p115" else c["name"],
+                    "name": {
+                        "p115": "115 网盘",
+                        "quark": "夸克网盘",
+                    }.get(c["kind"], c["name"]),
                     "enabled": bool(c["enabled"]),
                     "root": c["config"].get("root", ""),
                 }
@@ -2020,7 +3089,17 @@ def create_app(
 
     @app.get("/")
     def index():
-        return FileResponse(static / "index.html")
+        html = (static / "index.html").read_text(encoding="utf-8")
+        for asset in ("style.css", "app.js"):
+            try:
+                stamp = int((static / asset).stat().st_mtime)
+            except OSError:
+                continue
+            html = html.replace(
+                f"/static/{asset}?v={__version__}",
+                f"/static/{asset}?v={__version__}-{stamp}",
+            )
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     app.mount("/static", StaticFiles(directory=static), name="static")
     app.add_middleware(_CollapseSlashesMiddleware)
