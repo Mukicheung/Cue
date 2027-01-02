@@ -52,6 +52,6 @@ Built from two external runtimes, neither bundled in this repository:
 
 - Automated tests: `pytest -q`, `ruff check cinebridge tests`, `node --check cinebridge/static/app.js`, `python scripts/audit_release.py`.
 - External services (PanSou and official CLI) are mocked in `tests/test_local_extensions.py`.
-- Manually exercised on macOS (Apple Silicon, upstream `v2.1.3` base with local 2.1.2-equivalent scripts) before submission:
+- Manually exercised on macOS (Apple Silicon; full OAuth and real save flow also verified by the account owner):
   - PanSou share search and active `/api/check/links` validity checks returned live Quark share URLs and filtered expired ones.
-  - Official CLI `v1.0.26` `login` startup, OAuth URL generation, cancellation, and `login --token` invalid/expired code responses were exercised against the real Quark OAuth endpoints; full interactive account authorization + `saveas` requires a user to click "Authorize" with their own account and has not been asserted on behalf of a test account.
+  - Official CLI `v1.0.26` `login` startup, OAuth URL generation, cancellation, and `login --token` invalid/expired code responses were exercised against the real Quark OAuth endpoints; the account owner also completed full browser OAuth "Allow" authorization and a real `saveas` write into their personal Quark drive (`code=0` / CLI success message confirmed by the user).
