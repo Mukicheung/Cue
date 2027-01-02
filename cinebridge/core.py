@@ -813,7 +813,7 @@ class Store:
 
         cid = obj.get("id") or uuid.uuid4().hex
         kind = obj["kind"]
-        if kind not in ("alist", "json", "cd2", "gateway", "p115"):
+        if kind not in ("alist", "json", "cd2", "gateway", "p115", "quark"):
             raise ValueError("未知连接类型")
         with self.write_db() as db:
             config = dict(obj.get("config", {}))
@@ -821,7 +821,7 @@ class Store:
                 old_row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
                 old = self._decode_connection(old_row, private=True) if old_row else None
                 if old and not old.get("broken") and old["kind"] == kind:
-                    if kind == "p115":
+                    if kind in ("p115", "quark"):
                         for field in ("cookie", "account", "uid"):
                             if not config.get(field):
                                 config[field] = old["config"].get(field, "")
@@ -832,6 +832,10 @@ class Store:
             if kind == "p115":
                 if not config.get("cookie"):
                     raise ValueError("请先用 115 App 扫码登录")
+                config["root"] = normalize_cloud_path(config.get("root"), default="/Cue影音")
+            elif kind == "quark":
+                if not config.get("cookie"):
+                    raise ValueError("请先扫码或粘贴夸克 Cookie 登录")
                 config["root"] = normalize_cloud_path(config.get("root"), default="/Cue影音")
             else:
                 url = urlsplit(config.get("url", ""))
@@ -906,7 +910,15 @@ class Store:
             db.execute("DELETE FROM connections WHERE id=?", (cid,))
 
     def enqueue(self, title, magnet, downloader_id, root):
-        canonical_magnet, h = normalize_magnet(magnet)
+        try:
+            canonical_magnet, h = normalize_magnet(magnet)
+        except ValueError:
+            from .quark import looks_like_share, parse_quark_share, share_info_hash
+
+            if not looks_like_share(magnet):
+                raise
+            _pwd_id, _passcode, canonical_magnet = parse_quark_share(magnet)
+            h = share_info_hash(_pwd_id)
         if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/") or "\\" in root:
             raise ValueError("目标目录须为绝对云盘路径")
         norm_root = normalize_cloud_path(root, default="/")
@@ -919,9 +931,9 @@ class Store:
             ).fetchone()
             if existing:
                 tid, old_status = existing[0], existing[1]
-                if old_status in ("cancelled", "failed"):
+                if old_status in ("cancelled", "failed", "missing"):
                     db.execute(
-                        "UPDATE tasks SET title=?,magnet=?,folder=?,status='queued',progress=0,message='已重新提交',webhook_notified=0,updated=? WHERE id=?",
+                        "UPDATE tasks SET title=?,magnet=?,folder=?,files='[]',status='queued',progress=0,message='已重新提交',webhook_notified=0,updated=? WHERE id=?",
                         (title[:200], canonical_magnet, folder, now, tid),
                     )
             else:
@@ -957,12 +969,23 @@ class Store:
             )
 
     def unbind_p115(self):
+        return self._unbind_drive_kinds(("p115",), "已解绑 115 连接")
+
+    def unbind_quark(self):
+        return self._unbind_drive_kinds(("quark",), "已解绑夸克连接")
+
+    def _unbind_drive_kinds(self, kinds: tuple[str, ...], cancel_message: str):
         now = time.time()
+        placeholders = ",".join("?" for _ in kinds)
         with self.write_db() as db:
-            p115_ids = [
-                r[0] for r in db.execute("SELECT id FROM connections WHERE kind='p115'").fetchall()
+            drive_ids = [
+                r[0]
+                for r in db.execute(
+                    f"SELECT id FROM connections WHERE kind IN ({placeholders})",
+                    kinds,
+                ).fetchall()
             ]
-            for cid in p115_ids:
+            for cid in drive_ids:
                 active_tids = [
                     r[0]
                     for r in db.execute(
@@ -976,13 +999,13 @@ class Store:
                         (tid,),
                     )
                 db.execute(
-                    "UPDATE tasks SET status='cancelled',message='已解绑 115 连接',updated=? "
+                    "UPDATE tasks SET status='cancelled',message=?,updated=? "
                     "WHERE downloader_id=? AND status NOT IN ('completed','cancelled')",
-                    (now, cid),
+                    (cancel_message, now, cid),
                 )
                 db.execute("DELETE FROM connections WHERE id=?", (cid,))
             fallback_row = db.execute(
-                "SELECT id FROM connections WHERE kind IN ('p115','cd2') AND enabled=1 ORDER BY rowid LIMIT 1"
+                "SELECT id FROM connections WHERE kind IN ('p115','cd2','quark') AND enabled=1 ORDER BY rowid LIMIT 1"
             ).fetchone()
             fallback_drive_id = fallback_row[0] if fallback_row else ""
             for (raw_sub,) in db.execute("SELECT data FROM subscriptions ORDER BY rowid").fetchall():
@@ -990,14 +1013,14 @@ class Store:
                     sub = json.loads(raw_sub)
                 except ValueError:
                     continue
-                if sub.get("downloader_id") in p115_ids or (not fallback_drive_id and sub.get("auto_download")):
+                if sub.get("downloader_id") in drive_ids or (not fallback_drive_id and sub.get("auto_download")):
                     if fallback_drive_id and sub.get("auto_download"):
                         sub["downloader_id"] = fallback_drive_id
                     else:
                         sub["auto_download"] = False
                         sub["downloader_id"] = ""
                     db.execute("UPDATE subscriptions SET data=? WHERE id=?", (json.dumps(sub), sub["id"]))
-        return p115_ids
+        return drive_ids
 
     @staticmethod
     def _decode_task(row):
@@ -1021,7 +1044,7 @@ class Store:
         return [self._decode_task(row) for row in rows]
 
     def update_task(self, tid, **fields):
-        allowed = {"status", "progress", "message", "files"}
+        allowed = {"status", "progress", "message", "files", "folder"}
         if not fields or not fields.keys() <= allowed:
             raise ValueError("非法任务更新")
         if "files" in fields:
@@ -1344,7 +1367,7 @@ class Store:
                     if tid
                     else None
                 )
-                if not t_row or t_row[0] in ("cancelled", "failed"):
+                if not t_row or t_row[0] in ("cancelled", "failed", "missing"):
                     can_reset = True
                 elif not db.execute("SELECT 1 FROM connections WHERE id=?", (t_row[1],)).fetchone():
                     can_reset = True
@@ -1359,7 +1382,7 @@ class Store:
                 "UPDATE watchlist SET status='waiting', task_id=NULL, last_search=0 "
                 "WHERE status IN ('baseline', 'needs_review') "
                 "OR (status='queued' AND (task_id IS NULL OR task_id NOT IN "
-                "(SELECT id FROM tasks WHERE status NOT IN ('cancelled', 'failed') "
+                "(SELECT id FROM tasks WHERE status NOT IN ('cancelled', 'failed', 'missing') "
                 "AND downloader_id IN (SELECT id FROM connections))))"
             )
             count = cur.rowcount

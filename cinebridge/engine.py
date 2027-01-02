@@ -37,8 +37,9 @@ from .core import (
     validate_webhook_url,
 )
 from .p115 import P115AuthError, P115Direct
+from .quark import QuarkAuthError, QuarkDrive, QuarkUpstreamError, _safe_quark_text
 
-DRIVE_KINDS = ("p115", "cd2")
+DRIVE_KINDS = ("p115", "cd2", "quark")
 DEFAULT_PUBLIC_GATEWAY = "https://cue-api.nyork.cn"
 BUILTIN_SOURCE_ID = "builtin-gateway"
 WEBHOOK_USER_AGENT = "Cue-Webhook/2.1.2"
@@ -48,9 +49,47 @@ _ORIG_DOUBAN_FETCH = DoubanSource.fetch
 _HTML_POLL_INTERVAL = 6 * 3600
 
 
+def _submit_fail_fallback(kind: str) -> str:
+    if kind == "p115":
+        return "115 离线添加失败，请检查配额或登录状态"
+    if kind == "quark":
+        return "夸克离线添加失败，请检查配额或登录状态"
+    return "离线添加失败，请检查配额或登录状态"
+
+
+def _submit_result_uncertain(exc: BaseException) -> bool:
+    """True when the remote may already have accepted the task."""
+    if isinstance(exc, QuarkUpstreamError):
+        return bool(getattr(exc, "result_uncertain", False))
+    return True
+
+
+def _submit_review_message(exc: BaseException) -> str:
+    base = "提交超时结果待核对，将自动核查远端；不会自动重复提交"
+    parts = []
+    stage = str(getattr(exc, "stage", "") or "").strip()
+    http_status = getattr(exc, "http_status", None)
+    if stage:
+        parts.append(stage)
+    if http_status:
+        parts.append(f"HTTP {http_status}")
+    if isinstance(exc, QuarkUpstreamError):
+        detail = _safe_quark_text(str(exc).strip())
+    else:
+        detail = "提交过程出现异常"
+    if detail:
+        parts.append(detail)
+    reason = " ".join(parts).strip()
+    if not reason:
+        return base
+    return f"{base}。原因：{reason[:240]}"
+
+
 def _default_downloader(connection):
     if connection["kind"] == "p115":
         return P115Direct(connection["config"])
+    if connection["kind"] == "quark":
+        return QuarkDrive(connection["config"])
     return CD2(connection["config"])
 
 
@@ -74,6 +113,8 @@ class Engine:
         self._webhook_retry_delay = WEBHOOK_RETRY_DELAY
         self.lock = threading.RLock()
         self._tick_lock = threading.Lock()
+        self.library_lock = threading.Lock()
+        self._checked_cloud = {}
         self._search_waiting_lock = threading.Lock()
         self._search_pending = False
         self._syncing_sids: set[str] = set()
@@ -234,18 +275,94 @@ class Engine:
                         cached_item["info_hash"] = h
         return magnet
 
-    def enqueue_resource(self, rid, downloader_id=""):
+    def enqueue_resource(self, rid, downloader_id="", *, douban_title=""):
         if not downloader_id:
             choices = [c for c in self.store.connections() if c["kind"] in DRIVE_KINDS and c["enabled"]]
             if choices:
-                # Prefer native p115 over cd2 if both exist
-                p115s = [c for c in choices if c["kind"] == "p115"]
-                downloader_id = (p115s[0] if p115s else choices[0])["id"]
+                mode = self.store.get_setting("mode", "")
+                if mode == "quark":
+                    quarks = [c for c in choices if c["kind"] == "quark"]
+                    if not quarks:
+                        raise ValueError("请先绑定夸克网盘")
+                    downloader_id = quarks[0]["id"]
+                else:
+                    if mode == "115":
+                        choices = [c for c in choices if c["kind"] != "quark"]
+                        if not choices:
+                            raise ValueError("请先绑定 115 网盘")
+                    # Prefer native p115 over cd2 if both exist
+                    p115s = [c for c in choices if c["kind"] == "p115"]
+                    downloader_id = (p115s[0] if p115s else choices[0])["id"]
         item = self.store.resource(rid)
         c = self.store.connection(downloader_id, private=True)
         if not item or not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
-            raise ValueError("请选择有效资源和已启用的 115 连接")
-        return self.store.enqueue(item["title"], self.resolve(rid), c["id"], c["config"].get("root", "/Cue影音"))
+            raise ValueError("请选择有效资源和已启用的网盘连接")
+        from .connectors import repair_release
+        title = douban_title or repair_release(dict(item))["title"]
+        return self.store.enqueue(title, self.resolve(rid), c["id"], c["config"].get("root", "/Cue影音"))
+
+    def enqueue_share(self, share_url, title="", downloader_id=""):
+        from .quark import parse_quark_share
+
+        _pwd_id, _passcode, canonical = parse_quark_share(share_url)
+        if not downloader_id:
+            quarks = [
+                c
+                for c in self.store.connections()
+                if c["kind"] == "quark" and c["enabled"]
+            ]
+            if not quarks:
+                raise ValueError("请先绑定夸克网盘")
+            downloader_id = quarks[0]["id"]
+        c = self.store.connection(downloader_id, private=True)
+        if not c or c["kind"] != "quark" or not c["enabled"]:
+            raise ValueError("请选择已启用的夸克连接")
+        return self.store.enqueue(
+            title or f"夸克分享 {_pwd_id}",
+            canonical,
+            c["id"],
+            c["config"].get("root", "/Cue影音"),
+        )
+
+    def check_cloud(self, tid):
+        from .naming import check_files
+        with self.library_lock:
+            task = self.store.task(tid)
+            if not task or task["status"] not in ("completed", "missing"):
+                raise ValueError("当前任务无法核对")
+            connection = self.store.connection(task["downloader_id"], private=True)
+            if not connection or connection["kind"] != "quark" or not connection["enabled"]:
+                raise ValueError("请先连接夸克")
+            remote = self.downloader_factory(connection)
+            try:
+                missing = check_files(remote, task)
+            except Exception:
+                raise ValueError("无法读取夸克目录，已保留原状态，请稍后重试") from None
+            finally:
+                remote.close()
+            if missing is None:
+                raise ValueError("没有可核对的视频路径")
+            with self.lock:
+                if self.store.task(tid) != task:
+                    raise ValueError("任务已变化，请重新核对")
+                status = "missing" if missing else "completed"
+                note = f"原路径缺少 {missing} 个视频，可能已删除或移动" if missing else "夸克文件已核对"
+                if task["status"] != status:
+                    self.store.update_task(tid, status=status, message=note)
+            return {"message": note, "status": status}
+
+    def audit_cloud(self):
+        now = time.time()
+        ids = {c["id"] for c in self.store.connections() if c["kind"] == "quark" and c["enabled"]}
+        pending = [t for t in self.store.tasks() if t["downloader_id"] in ids
+                   and t["status"] in ("completed", "missing") and now - t["updated"] > 60
+                   and now - self._checked_cloud.get(t["id"], 0) >= 600]
+        for task in sorted(pending, key=lambda t: self._checked_cloud.get(t["id"], 0))[:3]:
+            if self.stop_event.is_set():
+                break
+            self._checked_cloud[task["id"]] = now
+            with contextlib.suppress(ValueError):
+                self.check_cloud(task["id"])
 
     def tick(self):
         with self._tick_lock:
@@ -545,16 +662,18 @@ class Engine:
                 remote = self.downloader_factory(connection)
                 remote.prepare(task["folder"])
             except Exception as exc:
-                if isinstance(exc, P115AuthError):
+                if isinstance(exc, (P115AuthError, QuarkAuthError)):
                     self._report_auth_expired(str(exc))
                 if is_safe_user_error(exc):
                     msg = str(exc)
                 else:
-                    msg = (
-                        "准备 115 目录失败，请检查扫码登录态与目录权限"
-                        if connection and connection.get("kind") == "p115"
-                        else "准备目录失败；请检查 CD2 连接和目录权限"
-                    )
+                    kind = connection.get("kind") if connection else ""
+                    if kind == "p115":
+                        msg = "准备 115 目录失败，请检查扫码登录态与目录权限"
+                    elif kind == "quark":
+                        msg = "准备夸克目录失败，请检查登录态与目录权限"
+                    else:
+                        msg = "准备目录失败；请检查 CD2 连接和目录权限"
                 with self.lock:
                     self.store.update_task(task["id"], status="failed", message=msg)
             else:
@@ -565,21 +684,29 @@ class Engine:
                             task["id"], status="submitted", message="已提交到离线队列，等待远端下载"
                         )
                 except Exception as exc:
-                    if isinstance(exc, P115AuthError):
+                    if isinstance(exc, (P115AuthError, QuarkAuthError)):
                         self._report_auth_expired(str(exc))
+                    kind = connection.get("kind") if connection else ""
                     if is_safe_user_error(exc):
                         with self.lock:
                             self.store.update_task(
                                 task["id"],
                                 status="failed",
-                                message=str(exc).strip() or "115 离线添加失败，请检查配额或登录状态",
+                                message=str(exc).strip() or _submit_fail_fallback(kind),
+                            )
+                    elif isinstance(exc, QuarkUpstreamError) and not _submit_result_uncertain(exc):
+                        with self.lock:
+                            self.store.update_task(
+                                task["id"],
+                                status="failed",
+                                message=str(exc).strip() or _submit_fail_fallback(kind),
                             )
                     else:
                         with self.lock:
                             self.store.update_task(
                                 task["id"],
                                 status="needs_review",
-                                message="提交超时结果待核对，将自动核查远端；不会自动重复提交",
+                                message=_submit_review_message(exc),
                             )
             finally:
                 if remote and hasattr(remote, "close"):
@@ -622,10 +749,19 @@ class Engine:
                                 if fallback_from_existing
                                 else "远端下载完成，媒体文件已验证"
                             )
+                            folder = task["folder"]
+                            if connection["kind"] == "quark" and self.store.get_setting("quark_rename", "1") == "1":
+                                from .naming import organize, plan
+                                try:
+                                    changes = plan(self.store, remote, task, files, layout=True)
+                                    folder, files, note = organize(remote, task, files, changes)
+                                    done_msg += " · " + note
+                                except Exception:
+                                    done_msg += " · 自动改名未完成，请核对目录"
                             if self._safe_update_polled_task(
                                 task["id"],
                                 status="completed",
-                                files=files,
+                                files=files, folder=folder,
                                 message=done_msg,
                             ):
                                 self.store.event("任务完成，媒体文件已验证")
@@ -647,14 +783,20 @@ class Engine:
                         )
                     elif status["status"] == "error":
                         self._verify_retries.pop(task["id"], None)
-                        err_msg = (
-                            "115 离线下载失败，可稍后重试"
-                            if connection.get("kind") == "p115"
-                            else "远端下载失败，请先处理 CD2 中的失败任务再重试"
-                        )
+                        kind = connection.get("kind")
+                        if kind == "p115":
+                            err_msg = "115 离线下载失败，可稍后重试"
+                        elif kind == "quark":
+                            err_msg = "夸克离线或转存失败，可稍后重试"
+                        else:
+                            err_msg = "远端下载失败，请先处理 CD2 中的失败任务再重试"
                         self._safe_update_polled_task(task["id"], status="failed", message=err_msg)
-                except P115AuthError as exc:
-                    msg = str(exc) or "115 登录态已过期，请重新扫码绑定"
+                except (P115AuthError, QuarkAuthError) as exc:
+                    msg = str(exc) or (
+                        "夸克登录态已过期，请重新绑定"
+                        if isinstance(exc, QuarkAuthError)
+                        else "115 登录态已过期，请重新扫码绑定"
+                    )
                     self._report_auth_expired(msg)
                     self._safe_update_polled_task(task["id"], message=msg)
                 except Exception as exc:
@@ -1134,7 +1276,7 @@ class Engine:
                 pref_did = cur_sub.get("downloader_id", "")
                 target_did = pref_did if pref_did in drive_ids else ""
                 try:
-                    task = self.enqueue_resource(candidate["id"], target_did)
+                    task = self.enqueue_resource(candidate["id"], target_did, douban_title=cur_wl["title"])
                     with self.store.write_db() as db:
                         db.execute(
                             "UPDATE watchlist SET status='queued',task_id=?,last_search=? WHERE id=? AND status='waiting'",
@@ -1209,6 +1351,7 @@ class Engine:
                             self.sync(sub["id"], manual=False)
                 self.search_waiting()
                 self.store.cleanup_resources()
+                self.audit_cloud()
                 self.worker_error = ""
             except Exception:
                 self.worker_error = "后台任务出错，下一轮重试"

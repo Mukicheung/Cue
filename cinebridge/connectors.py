@@ -395,6 +395,35 @@ def douban_cover(item):
         return ""
 
 
+def numbered_title(name):
+    """Recover a title number only when the release provides supporting evidence."""
+    text = re.sub(r"^(?:[【\[][^】\]]+[】\]]\s*)+", "", str(name or "").strip())
+    match = re.match(r"^([^【\[\]】()（）]{1,90}?[\u4e00-\u9fff])\s*((?:19|20)\d{2})(?!\d)", text)
+    if not match:
+        return None
+    prefix, number = match.groups()
+    tail = text[match.end():]
+    years = re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", tail)
+    other = {int(y) for y in years if y != number}
+    repeated = number in years and bool(other)
+    episodic = re.search(r"(?i)全\s*\d+\s*集|(?:^|[. _-])S\d{1,2}(?:E\d+)?\b", tail)
+    separate_year = re.match(r"[ ._（(]+(?:19|20)\d{2}(?!\d)", tail)
+    if not (prefix == "请回答" or repeated or (other and (episodic or separate_year))
+            or (other and int(number) > max(other))):
+        return None
+    return prefix + number, next(iter(other)) if len(other) == 1 else None
+
+
+def repair_release(item):
+    corrected = numbered_title(item.get("name"))
+    if corrected:
+        title, year = corrected
+        if year or str(item.get("year")) == title[-4:]:
+            item["year"] = year
+        item["title"] = title
+    return item
+
+
 def parse_release(name):
     raw_name = re.sub(r"\.torrent$", "", name or "", flags=re.I)
     work = raw_name
@@ -432,6 +461,8 @@ def parse_release(name):
     if not clean_title:
         clean_title = work.split(".")[0].replace("_", " ").strip(" ._-()[]") or raw_name.strip()
 
+    if recovered := numbered_title(work):
+        clean_title, year = recovered
     res_m = re.search(r"(?i)(2160|1080|720)p(?![A-Za-z0-9])", raw_name)
     if res_m:
         res_num = int(res_m.group(1))
@@ -734,7 +765,7 @@ class GatewaySource:
                     entry["magnet"] = norm_mag
                 except ValueError:
                     pass
-            result.append(entry)
+            result.append(repair_release(entry))
         return result
 
     def resolve(self, resource):
@@ -1110,6 +1141,13 @@ def _candidate_matches(title: str, year: int | None, r: dict) -> bool:
 
     # 年份校验：双方均有年份时允许 ±1 年误差（电影节首映年 vs 院线上映年）；跨年多季合集（S01-S05）命中目标季时放宽首季年份差
     r_year = r.get("year")
+    if recovered := numbered_title(r.get("name")):
+        if recovered[0][-4:] not in norm_target:
+            return False
+        r_year = recovered[1] or r_year
+        if str(r_year) == recovered[0][-4:]:
+            r_year = None
+        r = dict(r, title=recovered[0])
     if not r_year:
         ym = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", str(r.get("name") or ""))
         if ym and ym.group(1) not in norm_target:
