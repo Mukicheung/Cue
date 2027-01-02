@@ -1,5 +1,8 @@
 import base64
+import threading
+import time
 import xml.etree.ElementTree as ET
+from email.utils import formatdate
 
 import httpx
 from fastapi.testclient import TestClient
@@ -193,7 +196,8 @@ def test_webdav_get_head_and_range_proxy(tmp_path, monkeypatch):
     assert ranged.content == b"01234"
     assert ranged.headers["content-range"] == "bytes 0-4/10"
     assert ranged.headers["content-length"] == "5"
-    assert FakeQuark.download_calls[-1] == ("f1", "bytes=0-4")
+    # The full chunk was already fetched and cached, so the range request is a cache hit.
+    assert FakeQuark.download_calls == [("f1", "bytes=0-9")]
 
     calls_before_head = list(FakeQuark.download_calls)
     head = client.head(path)
@@ -340,12 +344,256 @@ def test_webdav_parallel_stream_uses_bounded_segments(tmp_path, monkeypatch):
     assert got.headers["content-range"] == f"bytes 3-{len(RangeQuark.content) - 1}/{len(RangeQuark.content)}"
     assert got.headers["content-length"] == str(len(RangeQuark.content) - 3)
     assert sorted(call[1] for call in RangeQuark.calls) == [
-        "bytes=11-18",
-        "bytes=19-26",
-        "bytes=27-34",
-        "bytes=3-10",
-        "bytes=35-35",
+        "bytes=0-7",
+        "bytes=16-23",
+        "bytes=24-31",
+        "bytes=32-35",
+        "bytes=8-15",
     ]
     assert all(resp.closed for resp in RangeQuark.responses)
     assert all(cli.closed for cli in RangeQuark.clients)
     assert all(inst.closed for inst in FakeQuark.instances)
+
+
+def test_webdav_range_probe_does_not_overfetch(tmp_path, monkeypatch):
+    client, _, _ = _make_app(tmp_path, monkeypatch)
+    path = "/dav/Cue%E5%BD%B1%E9%9F%B3/%E6%B2%99%E4%B8%98%202%20%282024%29.mkv"
+
+    probe = client.get(path, headers={"Range": "bytes=0-4"})
+    assert probe.status_code == 206
+    assert probe.content == b"01234"
+    assert FakeQuark.download_calls == [("f1", "bytes=0-4")]
+
+
+def test_webdav_chunk_cache_single_flight_and_eviction(monkeypatch):
+    from cinebridge import app as app_mod
+
+    monkeypatch.setattr(app_mod, "_DAV_CHUNK_CACHE_BYTES", 8)
+    monkeypatch.setattr(app_mod, "_DAV_CHUNK_CACHE_TTL", 60.0)
+    cache = app_mod._DavChunkCache()
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def loader():
+        calls.append("first")
+        started.set()
+        assert release.wait(2)
+        return b"12345678"
+
+    try:
+        key0 = ("c1", "f1", 16, 0)
+        fut1 = cache.get_or_schedule(key0, loader)
+        assert started.wait(2)
+        fut2 = cache.get_or_schedule(key0, lambda: b"duplicate")
+        assert fut2 is fut1
+        release.set()
+        assert fut1.result(timeout=2) == b"12345678"
+        assert calls == ["first"]
+        assert cache.get_or_schedule(key0, lambda: b"duplicate") is fut1
+
+        key1 = ("c1", "f1", 16, 1)
+        fut4 = cache.get_or_schedule(key1, lambda: b"abcdefgh")
+        assert fut4.result(timeout=2) == b"abcdefgh"
+        deadline = time.time() + 2
+        while time.time() < deadline and cache.peek_existing(key0) is not None:
+            time.sleep(0.01)
+        assert cache.peek_existing(key0) is None
+        assert cache.peek_existing(key1) is not None
+    finally:
+        release.set()
+        cache.close()
+
+
+def test_webdav_prefetcher_keeps_inflight_chunks_after_disconnect(monkeypatch):
+    from cinebridge import app as app_mod
+
+    monkeypatch.setattr(app_mod, "_DAV_FIRST_SEGMENT_SIZE", 8)
+    monkeypatch.setattr(app_mod, "_DAV_SEGMENT_SIZE", 4)
+    monkeypatch.setattr(app_mod, "_DAV_PREFETCH_SEGMENTS", 2)
+    monkeypatch.setattr(app_mod, "_DAV_CHUNK_CACHE_BYTES", 1024 * 1024)
+    content = b"0123456789abcdefghijklmnopqrstuvwxyz"
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    class SlowAdapter:
+        def __init__(self):
+            self.closed = False
+
+        def open_download(self, fid, range_header=""):
+            calls.append(range_header)
+            if range_header != "bytes=0-7":
+                started.set()
+                release.wait(2)
+            start, end = 0, len(content) - 1
+            if range_header.startswith("bytes="):
+                first, _, last = range_header.split("=", 1)[1].partition("-")
+                start = int(first)
+                if last:
+                    end = min(int(last), len(content) - 1)
+            data = content[start : end + 1]
+            return FakeClient(), FakeResponse(
+                content=data,
+                status_code=206,
+                headers={
+                    "content-length": str(len(data)),
+                    "content-range": f"bytes {start}-{end}/{len(content)}",
+                },
+            )
+
+        def close(self):
+            self.closed = True
+
+    cache = app_mod._DavChunkCache()
+    adapter1 = SlowAdapter()
+    lease1 = app_mod._DavAdapterLease(adapter1)
+    p1 = app_mod._DavSegmentPrefetcher(
+        lease1, cache, "c1", "f1", len(content), 0, len(content) - 1
+    )
+    try:
+        p1.prefetch_initial()
+        assert p1.result(0) == content[:8]
+        assert started.wait(2)
+        p1.close()
+        assert adapter1.closed is False
+        release.set()
+        full_key = ("c1", "f1", len(content), 1)
+        deadline = time.time() + 3
+        fut = None
+        while time.time() < deadline:
+            fut = cache.peek_existing(full_key)
+            if fut is not None:
+                try:
+                    if fut.result(timeout=1) == content[8:12]:
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.01)
+        assert fut is not None
+        deadline = time.time() + 2
+        while not adapter1.closed and time.time() < deadline:
+            time.sleep(0.01)
+        assert adapter1.closed is True
+
+        adapter2 = SlowAdapter()
+        calls.clear()
+        lease2 = app_mod._DavAdapterLease(adapter2)
+        p2 = app_mod._DavSegmentPrefetcher(lease2, cache, "c1", "f1", len(content), 8, 11)
+        try:
+            p2.prefetch_initial()
+            assert p2.result(0) == content[8:12]
+        finally:
+            p2.close()
+        assert calls == []
+        assert adapter2.closed is True
+    finally:
+        release.set()
+        p1.close()
+        cache.close()
+
+
+def test_webdav_prefetcher_reads_ahead_beyond_bounded_range(monkeypatch):
+    from cinebridge import app as app_mod
+
+    RangeQuark.calls = []
+    RangeQuark.responses = []
+    RangeQuark.clients = []
+    monkeypatch.setattr(app_mod, "_DAV_FIRST_SEGMENT_SIZE", 8)
+    monkeypatch.setattr(app_mod, "_DAV_SEGMENT_SIZE", 8)
+    monkeypatch.setattr(app_mod, "_DAV_PREFETCH_SEGMENTS", 2)
+    monkeypatch.setattr(app_mod, "_DAV_CHUNK_CACHE_BYTES", 1024 * 1024)
+    cache = app_mod._DavChunkCache()
+    adapter = RangeQuark({"cookie": "x"})
+    lease = app_mod._DavAdapterLease(adapter)
+    p = app_mod._DavSegmentPrefetcher(
+        lease, cache, "c-readahead", "f1", len(RangeQuark.content), 0, 7
+    )
+    try:
+        assert p.deliver_count == 1
+        assert p.segment_count == 3
+        p.prefetch_initial()
+        assert p.result(0) == RangeQuark.content[:8]
+        deadline = time.time() + 2
+        while time.time() < deadline and len(RangeQuark.calls) < 3:
+            time.sleep(0.01)
+        assert sorted(call[1] for call in RangeQuark.calls) == [
+            "bytes=0-7",
+            "bytes=16-23",
+            "bytes=8-15",
+        ]
+        assert cache.peek_existing(("c-readahead", "f1", len(RangeQuark.content), 1)) is not None
+        assert cache.peek_existing(("c-readahead", "f1", len(RangeQuark.content), 2)) is not None
+    finally:
+        p.close()
+        cache.close()
+
+
+class MtimeQuark(FakeQuark):
+    def stat(self, path):
+        item = super().stat(path)
+        if path == "/Cue影音/沙丘 2 (2024).mkv":
+            item = dict(item, mtime=1700000000.0)
+        return item
+
+
+def test_webdav_stable_mtime_and_conditional_requests(tmp_path, monkeypatch):
+    client, _, _ = _make_app(tmp_path, monkeypatch, adapter_cls=MtimeQuark)
+    path = "/dav/Cue%E5%BD%B1%E9%9F%B3/%E6%B2%99%E4%B8%98%202%20%282024%29.mkv"
+    expected_mtime = formatdate(1700000000, usegmt=True)
+
+    prop = client.request("PROPFIND", "/dav/Cue%E5%BD%B1%E9%9F%B3/%E6%B2%99%E4%B8%98%202%20%282024%29.mkv", headers={"Depth": "0"})
+    assert prop.status_code == 207
+    ns = {"d": "DAV:"}
+    node = _dav_xml(prop.text).find("d:response", ns)
+    assert node.find(".//d:getlastmodified", ns).text == expected_mtime
+
+    got = client.get(path, headers={"Range": "bytes=0-4"})
+    assert got.status_code == 206
+    assert got.headers["last-modified"] == expected_mtime
+    etag = got.headers["etag"]
+    assert etag == '"f1-10"'
+
+    calls = list(FakeQuark.download_calls)
+    cached = client.get(path, headers={"If-None-Match": etag})
+    assert cached.status_code == 304
+    assert cached.content == b""
+    assert cached.headers["last-modified"] == expected_mtime
+    assert FakeQuark.download_calls == calls
+
+    fresh = client.get(path, headers={"If-Modified-Since": formatdate(1700000100, usegmt=True)})
+    assert fresh.status_code == 304
+    assert FakeQuark.download_calls == calls
+
+
+class CountingQuark(FakeQuark):
+    calls = []
+
+    def stat(self, path):
+        CountingQuark.calls.append(("stat", path))
+        return super().stat(path)
+
+    def ls(self, path):
+        CountingQuark.calls.append(("ls", path))
+        return super().ls(path)
+
+
+def test_webdav_listing_primes_metadata_cache_for_playback(tmp_path, monkeypatch):
+    CountingQuark.calls = []
+    client, _, _ = _make_app(tmp_path, monkeypatch, adapter_cls=CountingQuark)
+    dir_path = "/dav/Cue%E5%BD%B1%E9%9F%B3"
+    file_path = "/dav/Cue%E5%BD%B1%E9%9F%B3/%E6%B2%99%E4%B8%98%202%20%282024%29.mkv"
+
+    first = client.request("PROPFIND", dir_path, headers={"Depth": "1"})
+    assert first.status_code == 207
+    calls_after_listing = list(CountingQuark.calls)
+    assert ("ls", "/Cue影音") in calls_after_listing
+
+    second = client.request("PROPFIND", dir_path, headers={"Depth": "1"})
+    assert second.status_code == 207
+    assert CountingQuark.calls == calls_after_listing
+
+    got = client.get(file_path, headers={"Range": "bytes=0-4"})
+    assert got.status_code == 206
+    assert got.content == b"01234"
+    assert CountingQuark.calls == calls_after_listing

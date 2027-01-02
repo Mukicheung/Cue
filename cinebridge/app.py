@@ -7,10 +7,11 @@ import re
 import tempfile
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from email.utils import formatdate
+from datetime import timezone
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, urlsplit
@@ -98,10 +99,12 @@ def _dav_href(cloud_path: str, is_dir: bool) -> str:
     return href
 
 
-def _dav_response_xml(href: str, name: str, is_dir: bool, size: int, fid: str = "") -> str:
+def _dav_response_xml(
+    href: str, name: str, is_dir: bool, size: int, fid: str = "", mtime: float = 0.0
+) -> str:
     safe_href = xml_escape(href, _XML_ATTR_ESCAPES)
     safe_name = xml_escape(name or "", _XML_ATTR_ESCAPES)
-    modified = formatdate(time.time(), usegmt=True)
+    modified = formatdate(mtime if mtime > 0 else time.time(), usegmt=True)
     if is_dir:
         props = (
             f"<d:displayname>{safe_name}</d:displayname>"
@@ -129,7 +132,12 @@ def _dav_response_xml(href: str, name: str, is_dir: bool, size: int, fid: str = 
 _DAV_CHUNK_SIZE = 256 * 1024
 _DAV_FIRST_SEGMENT_SIZE = 1024 * 1024
 _DAV_SEGMENT_SIZE = 4 * 1024 * 1024
-_DAV_PREFETCH_SEGMENTS = 5
+_DAV_PREFETCH_SEGMENTS = 4
+_DAV_GLOBAL_DOWNLOAD_SLOTS = 8
+_DAV_CHUNK_CACHE_BYTES = 128 * 1024 * 1024
+_DAV_CHUNK_CACHE_TTL = 300.0
+_DAV_META_CACHE_TTL = 120.0
+_DAV_LIST_CACHE_TTL = 60.0
 _DAV_SEGMENT_ATTEMPTS = 3
 _DAV_SEGMENT_MAX_SECONDS = 8.0
 _CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.IGNORECASE)
@@ -263,88 +271,378 @@ def _fetch_dav_segment(adapter, fid, start, end, cancel_event, active, active_lo
     raise last_error
 
 
-def _dav_segment_count(total: int) -> int:
-    first = min(_DAV_FIRST_SEGMENT_SIZE, total)
-    rest = total - first
+def _dav_chunk_bounds(index: int, total_size: int) -> tuple[int, int]:
+    first = min(max(1, int(_DAV_FIRST_SEGMENT_SIZE)), total_size)
+    if index <= 0:
+        return 0, max(0, first - 1)
+    seg_size = max(1, int(_DAV_SEGMENT_SIZE))
+    start = first + (index - 1) * seg_size
+    end = min(total_size, start + seg_size)
+    return start, end - 1
+
+
+def _dav_chunk_count(total_size: int) -> int:
+    if total_size <= 0:
+        return 0
+    first = min(max(1, int(_DAV_FIRST_SEGMENT_SIZE)), total_size)
+    rest = total_size - first
     if rest <= 0:
         return 1
-    return 1 + (rest + _DAV_SEGMENT_SIZE - 1) // _DAV_SEGMENT_SIZE
+    seg_size = max(1, int(_DAV_SEGMENT_SIZE))
+    return 1 + (rest + seg_size - 1) // seg_size
+
+
+def _dav_chunk_index(offset: int, total_size: int) -> int:
+    first = min(max(1, int(_DAV_FIRST_SEGMENT_SIZE)), total_size)
+    if offset < first:
+        return 0
+    seg_size = max(1, int(_DAV_SEGMENT_SIZE))
+    return 1 + (offset - first) // seg_size
+
+
+def _dav_range_segments(start: int, end: int, total_size: int) -> list[dict]:
+    if end < start or total_size <= 0:
+        return []
+    first_idx = _dav_chunk_index(start, total_size)
+    last_idx = _dav_chunk_index(end, total_size)
+    segments: list[dict] = []
+    for index in range(first_idx, last_idx + 1):
+        chunk_start, chunk_end = _dav_chunk_bounds(index, total_size)
+        if chunk_end < chunk_start:
+            continue
+        want_start = max(start, chunk_start)
+        want_end = min(end, chunk_end)
+        if want_end < want_start:
+            continue
+        segments.append(
+            {
+                "chunk_index": index,
+                "chunk_start": chunk_start,
+                "chunk_end": chunk_end,
+                "want_start": want_start,
+                "want_end": want_end,
+            }
+        )
+    return segments
+
+
+class _DavAdapterLease:
+    """Reference-counted adapter owner so disconnected streams let in-flight chunks finish."""
+
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self._lock = threading.Lock()
+        self._refs = 0
+        self._owner_released = False
+        self._closed = False
+
+    def acquire(self) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            self._refs += 1
+            return True
+
+    def release(self) -> None:
+        close = False
+        with self._lock:
+            if self._refs > 0:
+                self._refs -= 1
+            if self._owner_released and self._refs == 0 and not self._closed:
+                self._closed = True
+                close = True
+        if close:
+            try:
+                self.adapter.close()
+            except Exception:
+                pass
+
+    def release_owner(self) -> None:
+        close = False
+        with self._lock:
+            self._owner_released = True
+            if self._refs == 0 and not self._closed:
+                self._closed = True
+                close = True
+        if close:
+            try:
+                self.adapter.close()
+            except Exception:
+                pass
+
+
+class _DavChunkCacheEntry:
+    __slots__ = ("future", "expires_at", "size")
+
+    def __init__(self, future):
+        self.future = future
+        self.expires_at = 0.0
+        self.size = 0
+
+
+class _DavChunkCache:
+    """Bounded cross-request chunk cache with single-flight and a global download slot limit."""
+
+    def __init__(self):
+        self.max_bytes = max(0, int(_DAV_CHUNK_CACHE_BYTES))
+        self.ttl = max(0.0, float(_DAV_CHUNK_CACHE_TTL))
+        slots = max(1, int(_DAV_GLOBAL_DOWNLOAD_SLOTS))
+        self._executor = ThreadPoolExecutor(max_workers=slots, thread_name_prefix="cue-dav")
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple, _DavChunkCacheEntry] = OrderedDict()
+        self._total_bytes = 0
+        self._shutdown_event = threading.Event()
+        self._active: list[object] = []
+        self._active_lock = threading.Lock()
+        self._closed = False
+
+    def _drop_locked(self, key: tuple) -> None:
+        entry = self._entries.pop(key, None)
+        if entry is None:
+            return
+        fut = entry.future
+        if fut.done() and not fut.cancelled() and fut.exception() is None and entry.size:
+            self._total_bytes = max(0, self._total_bytes - entry.size)
+
+    def _lookup_locked(self, key: tuple, now: float):
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        fut = entry.future
+        if not fut.done():
+            self._entries.move_to_end(key)
+            return fut
+        if fut.cancelled():
+            self._drop_locked(key)
+            return None
+        if fut.exception() is not None:
+            self._drop_locked(key)
+            return None
+        if entry.expires_at > now or entry.expires_at == 0.0:
+            self._entries.move_to_end(key)
+            return fut
+        self._drop_locked(key)
+        return None
+
+    def _evict_locked(self, now: float) -> None:
+        for key, entry in list(self._entries.items()):
+            fut = entry.future
+            if not fut.done():
+                continue
+            if fut.cancelled() or fut.exception() is not None:
+                self._drop_locked(key)
+            elif entry.expires_at and entry.expires_at <= now:
+                self._drop_locked(key)
+        while self._total_bytes > self.max_bytes:
+            victim = None
+            for key, entry in self._entries.items():
+                if entry.future.done():
+                    victim = key
+                    break
+            if victim is None:
+                break
+            self._drop_locked(victim)
+
+    def _finalize(self, key: tuple, entry: _DavChunkCacheEntry, future) -> None:
+        try:
+            size = len(future.result())
+        except BaseException:
+            size = -1
+        with self._lock:
+            if self._entries.get(key) is not entry:
+                return
+            if size < 0:
+                self._entries.pop(key, None)
+                return
+            entry.size = size
+            entry.expires_at = time.monotonic() + self.ttl
+            self._total_bytes += size
+            self._entries.move_to_end(key)
+            self._evict_locked(time.monotonic())
+
+    def _run_loader(self, loader):
+        if self._shutdown_event.is_set():
+            raise _DavStreamCancelled()
+        return loader()
+
+    def peek_existing(self, key: tuple):
+        with self._lock:
+            return self._lookup_locked(key, time.monotonic())
+
+    def get_or_schedule(self, key: tuple, loader):
+        now = time.monotonic()
+        with self._lock:
+            if self._closed:
+                raise _DavStreamCancelled()
+            fut = self._lookup_locked(key, now)
+            if fut is not None:
+                return fut
+            fut = self._executor.submit(self._run_loader, loader)
+            entry = _DavChunkCacheEntry(fut)
+            self._entries[key] = entry
+            self._entries.move_to_end(key)
+        fut.add_done_callback(lambda f, k=key, e=entry: self._finalize(k, e, f))
+        return fut
+
+    def fetch_segment(self, adapter, fid: str, start: int, end: int) -> bytes:
+        return _fetch_dav_segment(
+            adapter,
+            fid,
+            start,
+            end,
+            self._shutdown_event,
+            self._active,
+            self._active_lock,
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._shutdown_event.set()
+            self._entries.clear()
+            self._total_bytes = 0
+        with self._active_lock:
+            active = list(self._active)
+        for response in active:
+            try:
+                response.close()
+            except Exception:
+                pass
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 class _DavSegmentPrefetcher:
-    def __init__(self, adapter, fid: str, start: int, end: int):
-        self.adapter = adapter
+    def __init__(self, lease: _DavAdapterLease, cache: _DavChunkCache, conn_id: str, fid: str, total_size: int, start: int, end: int):
+        self.lease = lease
+        self.cache = cache
+        self.conn_id = conn_id
         self.fid = fid
+        self.total_size = total_size
         self.start = start
         self.end = end
-        self.segment_count = _dav_segment_count(end - start + 1)
-        self.cancel_event = threading.Event()
-        self.active: list[object] = []
-        self.active_lock = threading.Lock()
-        self.executor = ThreadPoolExecutor(
-            max_workers=max(1, _DAV_PREFETCH_SEGMENTS), thread_name_prefix="cue-dav"
-        )
-        self.pending: dict[int, object] = {}
+        self.ahead = max(1, int(_DAV_PREFETCH_SEGMENTS))
+        segments = _dav_range_segments(start, end, total_size)
+        self.deliver_count = len(segments)
+        # Read-ahead beyond a bounded Range request keeps enough CDN requests in flight
+        # when players (VidHub/Infuse) ask for small chunks and reconnect frequently.
+        if segments and (end - start + 1) >= int(_DAV_FIRST_SEGMENT_SIZE) and end < total_size - 1:
+            last_index = segments[-1]["chunk_index"]
+            total_chunks = _dav_chunk_count(total_size)
+            for index in range(last_index + 1, min(total_chunks, last_index + 1 + self.ahead)):
+                chunk_start, chunk_end = _dav_chunk_bounds(index, total_size)
+                if chunk_end < chunk_start:
+                    continue
+                segments.append(
+                    {
+                        "chunk_index": index,
+                        "chunk_start": chunk_start,
+                        "chunk_end": chunk_end,
+                        "want_start": chunk_start,
+                        "want_end": chunk_end,
+                    }
+                )
+        self.segments = segments
+        self.segment_count = len(segments)
+        self.pending: dict[int, tuple] = {}
         self.closed = False
 
-    def bounds(self, index: int) -> tuple[int, int]:
-        if index == 0:
-            return self.start, min(self.end, self.start + _DAV_FIRST_SEGMENT_SIZE - 1)
-        seg_start = self.start + _DAV_FIRST_SEGMENT_SIZE + (index - 1) * _DAV_SEGMENT_SIZE
-        return seg_start, min(self.end, seg_start + _DAV_SEGMENT_SIZE - 1)
+    def _full_key(self, segment: dict) -> tuple:
+        return (self.conn_id, self.fid, self.total_size, segment["chunk_index"])
 
     def schedule(self, index: int) -> None:
-        if index < 0 or index >= self.segment_count or index in self.pending or self.closed:
+        if self.closed or index < 0 or index >= self.segment_count or index in self.pending:
             return
-        seg_start, seg_end = self.bounds(index)
-        self.pending[index] = self.executor.submit(
-            _fetch_dav_segment,
-            self.adapter,
-            self.fid,
-            seg_start,
-            seg_end,
-            self.cancel_event,
-            self.active,
-            self.active_lock,
-        )
+        segment = self.segments[index]
+        chunk_start = segment["chunk_start"]
+        chunk_end = segment["chunk_end"]
+        want_start = segment["want_start"]
+        want_end = segment["want_end"]
+        full_key = self._full_key(segment)
+        existing = None
+        if want_end >= chunk_end:
+            fetch_start, fetch_end = chunk_start, chunk_end
+        else:
+            existing = self.cache.peek_existing(full_key)
+            if existing is not None:
+                fetch_start, fetch_end = chunk_start, chunk_end
+            else:
+                fetch_start, fetch_end = want_start, want_end
+        if not self.lease.acquire():
+            return
+        released = False
+        release_lock = threading.Lock()
+
+        def release_once() -> None:
+            nonlocal released
+            with release_lock:
+                if released:
+                    return
+                released = True
+            self.lease.release()
+
+        if existing is not None:
+            fut = existing
+        else:
+            key = full_key if (fetch_start, fetch_end) == (chunk_start, chunk_end) else (
+                *full_key,
+                fetch_start,
+                fetch_end,
+            )
+            adapter = self.lease.adapter
+            fetch_segment = self.cache.fetch_segment
+            fid = self.fid
+
+            def loader(a=adapter, fs=fetch_start, fe=fetch_end):
+                return fetch_segment(a, fid, fs, fe)
+
+            try:
+                fut = self.cache.get_or_schedule(key, loader)
+            except Exception:
+                release_once()
+                raise
+        fut.add_done_callback(lambda _f: release_once())
+        self.pending[index] = (fut, fetch_start, want_start, want_end, release_once)
 
     def prefetch_initial(self) -> None:
-        for index in range(min(self.segment_count, max(1, _DAV_PREFETCH_SEGMENTS))):
+        for index in range(min(self.segment_count, self.ahead)):
             self.schedule(index)
 
     def result(self, index: int) -> bytes:
-        future = self.pending.pop(index)
-        return future.result()
+        if index not in self.pending:
+            self.schedule(index)
+        fut, fetch_start, want_start, want_end, release_once = self.pending.pop(index)
+        try:
+            raw = fut.result()
+        finally:
+            release_once()
+        if not self.closed:
+            self.schedule(index + self.ahead)
+        offset = want_start - fetch_start
+        length = want_end - want_start + 1
+        if offset == 0 and len(raw) == length:
+            return raw
+        return raw[offset : offset + length]
 
     def close(self) -> None:
         if self.closed:
             return
         self.closed = True
-        self.cancel_event.set()
-        with self.active_lock:
-            for response in self.active:
-                try:
-                    response.close()
-                except Exception:
-                    pass
-        for future in list(self.pending.values()):
-            future.cancel()
         self.pending.clear()
-        self.executor.shutdown(wait=False, cancel_futures=True)
+        self.lease.release_owner()
 
 
 def _dav_stream_chunks(prefetcher: _DavSegmentPrefetcher, first_data: bytes):
     try:
         for offset in range(0, len(first_data), _DAV_CHUNK_SIZE):
             yield first_data[offset : offset + _DAV_CHUNK_SIZE]
-        for index in range(1, prefetcher.segment_count):
-            prefetcher.schedule(index + _DAV_PREFETCH_SEGMENTS)
+        for index in range(1, prefetcher.deliver_count):
             data = prefetcher.result(index)
             for offset in range(0, len(data), _DAV_CHUNK_SIZE):
                 yield data[offset : offset + _DAV_CHUNK_SIZE]
     finally:
         prefetcher.close()
-        prefetcher.adapter.close()
 
 
 def _drive_adapter(connection: dict):
@@ -852,6 +1150,7 @@ def create_app(
         default_gw = ""
 
     engine = Engine(store, default_gateway=default_gw)
+    webdav_chunk_cache = _DavChunkCache()
 
     def _guard_demo():
         if is_demo:
@@ -868,6 +1167,7 @@ def create_app(
             thread = threading.Thread(target=engine.run, daemon=True, name="cinebridge-worker")
             thread.start()
         yield
+        webdav_chunk_cache.close()
         engine.stop()
         if thread:
             thread.join(timeout=3)
@@ -878,6 +1178,7 @@ def create_app(
         title="Cue", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
     app.state.store, app.state.engine = store, engine
+    app.state.webdav_chunk_cache = webdav_chunk_cache
     auth_guard_lock = threading.Lock()
     auth_failures: dict[str, dict[str, float | int]] = {}
     app.state.auth_failures = auth_failures
@@ -1849,6 +2150,20 @@ def create_app(
     webdav_meta_cache: dict[tuple[str, str], tuple[float, dict]] = {}
     webdav_list_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
 
+    def _remember_webdav_children_locked(conn_id: str, children: list[dict], now: float) -> None:
+        for child in children:
+            path = str(child.get("path") or "")
+            if not path:
+                continue
+            meta_key = (conn_id, path)
+            if meta_key not in webdav_meta_cache and len(webdav_meta_cache) >= 2048:
+                for cache_key, (expiry, _) in list(webdav_meta_cache.items()):
+                    if expiry <= now:
+                        webdav_meta_cache.pop(cache_key, None)
+                if len(webdav_meta_cache) >= 2048:
+                    webdav_meta_cache.pop(next(iter(webdav_meta_cache)), None)
+            webdav_meta_cache[meta_key] = (now + _DAV_META_CACHE_TTL, dict(child))
+
     def _webdav_stat_cached(conn_id: str, cloud_path: str, adapter) -> dict:
         key = (conn_id, cloud_path)
         now = time.time()
@@ -1870,7 +2185,7 @@ def create_app(
                 for cache_key, (expiry, _) in list(webdav_meta_cache.items()):
                     if expiry <= now:
                         webdav_meta_cache.pop(cache_key, None)
-            webdav_meta_cache[key] = (now + 120.0, dict(item))
+            webdav_meta_cache[key] = (now + _DAV_META_CACHE_TTL, dict(item))
         return item
 
     def _webdav_children_cached(conn_id: str, cloud_path: str, adapter) -> list[dict]:
@@ -1879,15 +2194,21 @@ def create_app(
         with webdav_cache_lock:
             entry = webdav_list_cache.get(key)
             if entry and entry[0] > now:
-                return [dict(child) for child in entry[1]]
+                children = [dict(child) for child in entry[1]]
+                _remember_webdav_children_locked(conn_id, children, now)
+                return children
         try:
             children = adapter.ls(cloud_path)
         except QuarkAuthError:
             raise
         except ValueError:
-            children = []
+            with webdav_cache_lock:
+                webdav_list_cache.pop(key, None)
+            return []
+        children = [dict(child) for child in children]
         with webdav_cache_lock:
-            webdav_list_cache[key] = (now + 5.0, [dict(child) for child in children])
+            webdav_list_cache[key] = (now + _DAV_LIST_CACHE_TTL, [dict(child) for child in children])
+            _remember_webdav_children_locked(conn_id, children, now)
         return children
 
     shortcut_file = Path(__file__).parent / "shortcuts" / "cue.shortcut"
@@ -2386,11 +2707,14 @@ def create_app(
                 media_type="text/plain; charset=utf-8",
             )
         adapter = None
+        lease = None
         conn_id = str(full.get("id") or "")
         try:
             adapter = _drive_adapter(full)
+            lease = _DavAdapterLease(adapter)
+            adapter = None
             try:
-                item = _webdav_stat_cached(conn_id, cloud_path, adapter)
+                item = _webdav_stat_cached(conn_id, cloud_path, lease.adapter)
             except QuarkAuthError:
                 raise
             except ValueError as exc:
@@ -2410,10 +2734,11 @@ def create_app(
                         bool(item["is_dir"]),
                         item.get("size") or 0,
                         str(item.get("fid") or ""),
+                        float(item.get("mtime") or 0.0),
                     )
                 ]
                 if item["is_dir"] and depth != "0":
-                    children = _webdav_children_cached(conn_id, cloud_path, adapter)
+                    children = _webdav_children_cached(conn_id, cloud_path, lease.adapter)
                     for child in children:
                         responses_xml.append(
                             _dav_response_xml(
@@ -2422,6 +2747,7 @@ def create_app(
                                 bool(child.get("is_dir")),
                                 child.get("size") or 0,
                                 str(child.get("fid") or ""),
+                                float(child.get("mtime") or 0.0),
                             )
                         )
                 body = (
@@ -2447,7 +2773,32 @@ def create_app(
             if not fid:
                 return Response("文件编号缺失", status_code=502, media_type="text/plain; charset=utf-8")
             total_size = int(item.get("size") or 0)
+            mtime = float(item.get("mtime") or 0.0)
+            etag = f'"{fid}-{total_size}"'
+            last_modified = formatdate(mtime if mtime > 0 else time.time(), usegmt=True)
             range_hdr = (request.headers.get("range") or "").strip()
+            if method in ("GET", "HEAD") and not range_hdr:
+                not_modified = False
+                inm = (request.headers.get("if-none-match") or "").strip()
+                if inm:
+                    tags = {part.strip().removeprefix("W/") for part in inm.split(",") if part.strip()}
+                    not_modified = "*" in tags or etag in tags
+                else:
+                    ims = (request.headers.get("if-modified-since") or "").strip()
+                    if ims and mtime > 0:
+                        try:
+                            parsed_dt = parsedate_to_datetime(ims)
+                            if parsed_dt is not None:
+                                if parsed_dt.tzinfo is None:
+                                    parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                                not_modified = int(mtime) <= int(parsed_dt.timestamp())
+                        except (TypeError, ValueError, OverflowError):
+                            not_modified = False
+                if not_modified:
+                    return Response(
+                        status_code=304,
+                        headers={"ETag": etag, "Last-Modified": last_modified, "DAV": "1"},
+                    )
             try:
                 parsed_range = _parse_dav_range(range_hdr, total_size) if range_hdr else None
             except _DavRangeNotSatisfiable:
@@ -2471,8 +2822,8 @@ def create_app(
                 "Content-Type": ctype,
                 "Accept-Ranges": "bytes",
                 "DAV": "1",
-                "ETag": f'"{fid}-{total_size}"',
-                "Last-Modified": formatdate(time.time(), usegmt=True),
+                "ETag": etag,
+                "Last-Modified": last_modified,
             }
             if total_size > 0:
                 out_headers["Content-Length"] = str(end - start + 1)
@@ -2484,26 +2835,25 @@ def create_app(
                 return Response(status_code=status_code, headers=out_headers)
             if total_size <= 0:
                 return Response(status_code=200, headers=out_headers)
-            total_len = end - start + 1
-            if _dav_segment_count(total_len) == 1:
-                first_data = _fetch_dav_segment(
-                    adapter, fid, start, end, threading.Event(), [], threading.Lock()
-                )
-                return Response(content=first_data, status_code=status_code, headers=out_headers)
-            prefetcher = _DavSegmentPrefetcher(adapter, fid, start, end)
-            prefetcher.prefetch_initial()
+            prefetcher = _DavSegmentPrefetcher(
+                lease, webdav_chunk_cache, conn_id, fid, total_size, start, end
+            )
+            lease = None
             try:
+                prefetcher.prefetch_initial()
                 first_data = prefetcher.result(0)
             except Exception:
                 prefetcher.close()
                 raise
-            prefetcher.schedule(_DAV_PREFETCH_SEGMENTS)
+            if prefetcher.deliver_count == 1:
+                prefetcher.close()
+                return Response(content=first_data, status_code=status_code, headers=out_headers)
             stream_response = StreamingResponse(
                 _dav_stream_chunks(prefetcher, first_data),
                 status_code=status_code,
                 headers=out_headers,
             )
-            adapter = None
+            prefetcher = None
             return stream_response
         except QuarkAuthError:
             return Response(
@@ -2520,8 +2870,8 @@ def create_app(
                 "夸克网盘请求失败，请稍后重试", status_code=502, media_type="text/plain; charset=utf-8"
             )
         finally:
-            if adapter is not None:
-                adapter.close()
+            if lease is not None:
+                lease.release_owner()
 
     @app.post("/api/cue/shortcut")
     async def api_cue_shortcut(request: Request, format: str = "json"):

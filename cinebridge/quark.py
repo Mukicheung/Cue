@@ -100,6 +100,9 @@ _DOWNLOAD_LINK_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
 _DOWNLOAD_LINK_LOCK = threading.Lock()
 _CDN_CLIENT_LOCK = threading.Lock()
 _CDN_CLIENT: httpx.Client | None = None
+_API_CLIENT_LOCK = threading.Lock()
+_API_CLIENT: httpx.Client | None = None
+_DOWNLOAD_LINK_SHARDS = tuple(threading.Lock() for _ in range(16))
 
 
 class _SharedClientLease:
@@ -193,6 +196,17 @@ def _http_client(
         proxy=proxy_url or None,
         headers=req_headers,
     )
+
+
+def _api_http_client() -> httpx.Client:
+    global _API_CLIENT
+    client = _API_CLIENT
+    if client is not None and not client.is_closed:
+        return client
+    with _API_CLIENT_LOCK:
+        if _API_CLIENT is None or _API_CLIENT.is_closed:
+            _API_CLIENT = _http_client("", "drive.quark.cn")
+        return _API_CLIENT
 
 
 def qr_login_url(token: str) -> str:
@@ -525,6 +539,23 @@ def _entry_name(entry: dict) -> str:
     return html_lib.unescape(str(entry.get("file_name") or entry.get("name") or ""))
 
 
+def _entry_mtime(entry: dict) -> float:
+    for key in ("updated_at", "last_update_at", "created_at"):
+        raw = entry.get(key)
+        if raw is None:
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if value <= 0:
+            continue
+        if value > 1e12:
+            value /= 1000.0
+        return value
+    return 0.0
+
+
 def _parse_file_nos(files) -> list[int]:
     selected: set[int] = set()
     if not isinstance(files, list):
@@ -563,8 +594,8 @@ class QuarkDirect:
         self.cookie = str(self.config.get("cookie") or "").strip()
         if not self.cookie:
             raise ValueError("尚未扫码登录夸克网盘")
-        self.http = http or _http_client(self.cookie, "drive.quark.cn")
-        self._own_http = http is None
+        self.http = http if http is not None else _api_http_client()
+        self._own_http = False
         self._uid = self._parse_uid(self.cookie)
         self._fid_cache: dict[str, str] = {"/": "0"}
         self.parse_interval = 1.5
@@ -880,6 +911,9 @@ class QuarkDirect:
                 item["fid"] = efid
                 if is_dir:
                     self._fid_cache[full] = efid
+            mtime = _entry_mtime(e)
+            if mtime > 0:
+                item["mtime"] = mtime
             out.append(item)
         return out
 
@@ -902,26 +936,22 @@ class QuarkDirect:
         file_id = str(fid or "").strip()
         if not file_id:
             return
-        with _DOWNLOAD_LINK_LOCK:
-            _DOWNLOAD_LINK_CACHE.pop(self._link_cache_key(self.cookie, file_id), None)
+        cache_key = self._link_cache_key(self.cookie, file_id)
+        shard = _DOWNLOAD_LINK_SHARDS[hash(cache_key) % len(_DOWNLOAD_LINK_SHARDS)]
+        with shard, _DOWNLOAD_LINK_LOCK:
+            _DOWNLOAD_LINK_CACHE.pop(cache_key, None)
 
     def download_link(self, fid: str) -> dict:
         file_id = str(fid or "").strip()
         if not file_id:
             raise ValueError("缺少夸克文件编号")
         cache_key = self._link_cache_key(self.cookie, file_id)
-        now = time.time()
-        with _DOWNLOAD_LINK_LOCK:
-            cached = _DOWNLOAD_LINK_CACHE.get(cache_key)
-            if cached and cached[0] > now:
-                url = cached[1]
-            else:
-                url = ""
-        if not url:
+        shard = _DOWNLOAD_LINK_SHARDS[hash(cache_key) % len(_DOWNLOAD_LINK_SHARDS)]
+        with shard:
+            now = time.time()
             with _DOWNLOAD_LINK_LOCK:
                 cached = _DOWNLOAD_LINK_CACHE.get(cache_key)
-                if cached and cached[0] > now:
-                    url = cached[1]
+                url = cached[1] if cached and cached[0] > now else ""
             if not url:
                 r = self.http.post(
                     PC_BASE + "/file/download",

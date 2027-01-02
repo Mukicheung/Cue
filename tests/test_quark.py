@@ -963,3 +963,52 @@ def test_task_readd_rechecks_quark_and_requeues_deleted_task(tmp_path, monkeypat
     assert res.status_code == 200
     assert res.json()["state"] == "requeued"
     assert len(FakeQuark.instances) == before
+
+
+def test_quark_direct_ls_exposes_mtime():
+    def handler(request):
+        if request.url.path.endswith("/file/sort"):
+            return httpx.Response(
+                200,
+                json={
+                    "status": 200,
+                    "code": 0,
+                    "data": {
+                        "list": [
+                            {
+                                "fid": "f1",
+                                "file_name": "Movie.mkv",
+                                "size": 10,
+                                "dir": False,
+                                "updated_at": 1700000000000,
+                            }
+                        ]
+                    },
+                },
+            )
+        raise AssertionError(f"unexpected request {request.url}")
+
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False) as client:
+        d = QuarkDirect({"cookie": COOKIE}, http=client)
+        items = d.ls("/")
+    assert items == [
+        {
+            "name": "Movie.mkv",
+            "path": "/Movie.mkv",
+            "is_dir": False,
+            "size": 10,
+            "fid": "f1",
+            "mtime": 1700000000.0,
+        }
+    ]
+
+
+def test_quark_direct_reuses_shared_api_http_client(monkeypatch):
+    fake = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})))
+    monkeypatch.setattr(quark_mod, "_API_CLIENT", None)
+    monkeypatch.setattr(quark_mod, "_http_client", lambda *a, **k: fake)
+    d1 = QuarkDirect({"cookie": COOKIE})
+    d2 = QuarkDirect({"cookie": COOKIE})
+    assert d1.http is fake
+    assert d2.http is fake
+    fake.close()
